@@ -58,6 +58,10 @@ const BOOKING_PAYMENT_FILTERS = {
   unpaid: "(a.payment_status = 'pending' OR a.payment_status IS NULL)",
   failed: "a.payment_status = 'failed'",
   refunded: "(a.status = 'refunded' OR a.payment_status = 'refunded')",
+  // The customer paid at some point: paid, plus bookings refunded later
+  // (Bookings by Order Date V2's default table view).
+  paid_or_refunded:
+    "(a.payment_status IN ('success', 'sucssess', 'refunded') OR a.status = 'refunded')",
 };
 const BOOKING_LIST_MAX_LIMIT = 10000;
 // What one appointment_items row adds to a partner's invoice - the pricing
@@ -286,9 +290,11 @@ const dayString = (value) => {
 };
 
 // ── Invoices & payouts V2 (InvoicePayoutsV2 page) ──
-// An invoice is one salon's non-cancelled bookings on one visit day (same
-// rule and pricing as getInvoiceDetailsForPartner); it is paid when an
-// InvoicePayouts row exists for (store_id, invoice_date). Store.
+// An invoice is one salon's bookings on one visit day, minus cancelled and
+// refunded ones (same rule and pricing as getInvoiceDetailsForPartner); it
+// is paid when an InvoicePayouts row exists for (store_id, invoice_date).
+// A booking refunded after its day was paid out drops out of the invoice,
+// but the stored payout amount stays what was actually paid. Store.
 // payout_frequency only decides when that day's money is DUE:
 //   daily   -> the next day
 //   weekly  -> the Monday after its Mon-Sun week
@@ -318,7 +324,7 @@ const INVOICE_DAYS_SQL = `
   LEFT JOIN StoreServices ss ON ai.service_id = ss.id
   LEFT JOIN Combo cb ON ai.combo_id = cb.id
   WHERE a.booking_date >= :daysFrom AND a.booking_date < :daysEnd
-    AND a.status != 'cancelled'
+    AND a.status NOT IN ('cancelled', 'refunded')
   GROUP BY a.store_id, DATE(a.booking_date)`;
 // Payout due date for an invoice day `d.invoice_date` of salon `s`.
 const INVOICE_DUE_DATE_SQL = `
@@ -435,7 +441,7 @@ const MONTHLY_BOOKINGS_SQL = `
   LEFT JOIN Slots sl ON sl.id = a.slot_id
   WHERE ${PAID_BOOKING_SQL} AND a.booking_date >= :fromDate AND a.booking_date < :toEnd
   GROUP BY a.store_id`;
-// Invoice value (same pricing and "not cancelled" rule as the invoice page)
+// Invoice value (same pricing and "not cancelled / refunded" rule as the invoice page)
 // and CAC (paid, not cancelled / refunded - same as the dashboard).
 const MONTHLY_ITEMS_SQL = `
   SELECT a.store_id,
@@ -447,7 +453,7 @@ const MONTHLY_ITEMS_SQL = `
   INNER JOIN appointment_items ai ON ai.appointment_id = a.id
   LEFT JOIN StoreServices ss ON ai.service_id = ss.id
   LEFT JOIN Combo cb ON ai.combo_id = cb.id
-  WHERE a.booking_date >= :fromDate AND a.booking_date < :toEnd AND a.status != 'cancelled'
+  WHERE a.booking_date >= :fromDate AND a.booking_date < :toEnd AND a.status NOT IN ('cancelled', 'refunded')
   GROUP BY a.store_id`;
 const MONTHLY_PAYOUTS_SQL = `
   SELECT store_id, COALESCE(SUM(amount), 0) AS payout,
@@ -460,7 +466,7 @@ const MONTHLY_SALONS_SQL = `
   SELECT DISTINCT a.store_id
   FROM appointments a
   WHERE a.booking_date >= :fromDate AND a.booking_date < :toEnd
-    AND (${PAID_BOOKING_SQL} OR a.status != 'cancelled')`;
+    AND (${PAID_BOOKING_SQL} OR a.status NOT IN ('cancelled', 'refunded'))`;
 
 // ── Analytics intelligence V2 (AnalyticsIntelligenceV2 page) ──
 // Salon profitability tiers by contribution margin %, and switching-risk
@@ -2152,7 +2158,7 @@ adminDbController.app = {
             LEFT JOIN InvoicePayouts ip
               ON ip.store_id = a.store_id AND ip.invoice_date = DATE(a.booking_date)
             WHERE a.booking_date >= :overdueFrom AND a.booking_date < :today
-              AND a.status != 'cancelled'
+              AND a.status NOT IN ('cancelled', 'refunded')
               AND ip.id IS NULL
             GROUP BY a.store_id, DATE(a.booking_date)
             `,
@@ -3621,10 +3627,13 @@ saveSuccessfulNotificationTokens: async (successTokens) => {
       throw Error.SomethingWentWrong("Failed to fetch refund request");
     }
   },
+  // Soft delete. 'inactive' now means paused (still listed in the admin
+  // panel); 'deleted' drops the banner from every list.
   deletebanner: async (data) => {
     try {
       return await adminDbController.Models.Banner.update({
-        status: "inactive",
+        status: "deleted",
+        updated_at: new Date(),
       }, {
         where: { id: data.id }
       });
@@ -3713,8 +3722,37 @@ saveSuccessfulNotificationTokens: async (successTokens) => {
     }
   },
 
-  addbanner: async (data, file) => {
-    console.log("🚀 ~ data:", data)
+  // Banner V2 page: every banner that isn't deleted (active and paused), with
+  // the linked salon and the admin who added it. The page works out
+  // Scheduled / Expired from start_date / end_date itself.
+  getBannersV2: async () => {
+    try {
+      return await adminDbController.connection.query(
+        `
+        SELECT
+          b.id, b.store_id, b.image, b.date, b.status, b.type, b.place, b.issub,
+          b.color, b.name, b.description, b.start_date, b.end_date, b.sort_order,
+          b.created_by, b.updated_at,
+          s.name AS store_name,
+          s.email AS store_email,
+          s.phone AS store_phone,
+          ad.name AS created_by_name
+        FROM Banner b
+        LEFT JOIN Store s ON s.id = b.store_id
+        LEFT JOIN admin ad ON ad.id = b.created_by
+        WHERE b.status IN ('active', 'inactive')
+        ORDER BY b.date DESC, b.id DESC
+        `,
+        { type: Sequelize.QueryTypes.SELECT }
+      );
+    } catch (error) {
+      console.log("🚀 ~ getBannersV2 error:", error);
+      throw Error.SomethingWentWrong("Failed to fetch banners");
+    }
+  },
+
+  // `fields` comes from bannerFields() in adminappmiddleware.js.
+  addbanner: async (data, file, fields = {}) => {
     try {
       return await adminDbController.Models.Banner.create({
         store_id: data?.store_id || null,
@@ -3723,11 +3761,35 @@ saveSuccessfulNotificationTokens: async (successTokens) => {
         date: new Date(),
         type: data?.type,
         place: data?.place,
-        issub: data?.issub || false
+        issub: data?.issub || false,
+        ...fields,
       });
     } catch (error) {
       console.log("🚀 ~ error:", error)
       throw Error.SomethingWentWrong("Failed to add banner");
+    }
+  },
+
+  getBannerById: async (id) => {
+    try {
+      return await adminDbController.Models.Banner.findOne({
+        where: { id, status: { [Op.in]: ["active", "inactive"] } },
+        raw: true,
+      });
+    } catch (error) {
+      throw Error.SomethingWentWrong("Failed to fetch banner");
+    }
+  },
+
+  updateBanner: async (id, fields) => {
+    try {
+      return await adminDbController.Models.Banner.update(
+        { ...fields, updated_at: new Date() },
+        { where: { id, status: { [Op.in]: ["active", "inactive"] } } }
+      );
+    } catch (error) {
+      console.log("🚀 ~ updateBanner error:", error);
+      throw Error.SomethingWentWrong("Failed to update banner");
     }
   },
   getBookings: async (data) => {
@@ -4174,7 +4236,7 @@ getBookingsSummaryV2: async (data = {}) => {
         LEFT JOIN StoreServices ss ON ai.service_id = ss.id
         LEFT JOIN Combo cb ON ai.combo_id = cb.id
         WHERE a.${column} >= :fromDate AND a.${column} < :toDateEnd
-          AND a.status <> 'cancelled'
+          AND a.status NOT IN ('cancelled', 'refunded')
           AND (ss.id IS NOT NULL OR cb.id IS NOT NULL)
         `,
         {
@@ -5124,27 +5186,6 @@ New Customers: ${result.new_customers_percentage || 0}%, Returning Customers: ${
       });
     } catch (error) {
       throw Error.SomethingWentWrong("Failed to fetch active subscriptions");
-    }
-  },
-  checkbannerquantity: async (body, start_date, end_date) => {
-    try {
-      let sql = `SELECT COUNT(b.id) as total_banner 
-              FROM Banner b 
-              WHERE b.store_id = :store_id 
-              AND b.status = 'active' 
-              AND b.date <= :end_date 
-              AND b.date >= :start_date`;
-
-      return await adminDbController.connection.query(sql, {
-        replacements: {
-          store_id: body.id,
-          start_date: start_date,
-          end_date: end_date
-        },
-        type: Sequelize.QueryTypes.SELECT
-      });
-    } catch (error) {
-      throw Error.SomethingWentWrong("Failed to check banner quantity");
     }
   },
   checkbannerquantity: async (body, start_date, end_date) => {
@@ -7176,7 +7217,7 @@ verifypartnerdetails: async (data) => {
         INNER JOIN Store d ON a.store_id = d.id
         LEFT JOIN InvoicePayouts ip ON ip.store_id = d.id AND ip.invoice_date = :invoiceDate
         WHERE DATE(a.booking_date) = :invoiceDate
-          AND a.status != 'cancelled'
+          AND a.status NOT IN ('cancelled', 'refunded')
         GROUP BY d.id, d.name, d.phone, d.email, d.whatsapp_number, ip.id, ip.amount, ip.marked_by, ip.paid_at
         ${statusFilter === "completed" ? "HAVING ip.id IS NOT NULL" : ""}
         ${statusFilter === "pending" ? "HAVING ip.id IS NULL" : ""}
@@ -7276,7 +7317,7 @@ verifypartnerdetails: async (data) => {
         LEFT JOIN Slots e ON a.slot_id = e.id
         WHERE a.store_id = :partnerId
           AND DATE(a.booking_date) = :invoiceDate
-          AND a.status != 'cancelled'
+          AND a.status NOT IN ('cancelled', 'refunded')
         ORDER BY a.booking_date ASC, e.\`from\` ASC, a.id ASC
         `,
         {
@@ -13281,7 +13322,7 @@ verifypartnerdetails: async (data) => {
         FROM appointments a
         INNER JOIN Store d ON a.store_id = d.id
         WHERE DATE(a.booking_date) BETWEEN :fromDate AND :toDate
-          AND a.status != 'cancelled'
+          AND a.status NOT IN ('cancelled', 'refunded')
         GROUP BY d.id, d.name, d.phone, d.email, d.whatsapp_number
         ORDER BY d.name ASC
         `,
@@ -13376,7 +13417,7 @@ verifypartnerdetails: async (data) => {
         LEFT JOIN Slots e ON a.slot_id = e.id
         WHERE a.store_id = :partnerId
           AND DATE(a.booking_date) BETWEEN :fromDate AND :toDate
-          AND a.status != 'cancelled'
+          AND a.status NOT IN ('cancelled', 'refunded')
         ORDER BY a.booking_date ASC, e.\`from\` ASC, a.id ASC
         `,
         {
