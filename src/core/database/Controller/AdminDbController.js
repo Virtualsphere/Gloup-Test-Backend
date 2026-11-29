@@ -290,9 +290,11 @@ const dayString = (value) => {
 };
 
 // ── Invoices & payouts V2 (InvoicePayoutsV2 page) ──
-// An invoice is one salon's non-cancelled bookings on one visit day (same
-// rule and pricing as getInvoiceDetailsForPartner); it is paid when an
-// InvoicePayouts row exists for (store_id, invoice_date). Store.
+// An invoice is one salon's bookings on one visit day, minus cancelled and
+// refunded ones (same rule and pricing as getInvoiceDetailsForPartner); it
+// is paid when an InvoicePayouts row exists for (store_id, invoice_date).
+// A booking refunded after its day was paid out drops out of the invoice,
+// but the stored payout amount stays what was actually paid. Store.
 // payout_frequency only decides when that day's money is DUE:
 //   daily   -> the next day
 //   weekly  -> the Monday after its Mon-Sun week
@@ -322,7 +324,7 @@ const INVOICE_DAYS_SQL = `
   LEFT JOIN StoreServices ss ON ai.service_id = ss.id
   LEFT JOIN Combo cb ON ai.combo_id = cb.id
   WHERE a.booking_date >= :daysFrom AND a.booking_date < :daysEnd
-    AND a.status != 'cancelled'
+    AND a.status NOT IN ('cancelled', 'refunded')
   GROUP BY a.store_id, DATE(a.booking_date)`;
 // Payout due date for an invoice day `d.invoice_date` of salon `s`.
 const INVOICE_DUE_DATE_SQL = `
@@ -439,7 +441,7 @@ const MONTHLY_BOOKINGS_SQL = `
   LEFT JOIN Slots sl ON sl.id = a.slot_id
   WHERE ${PAID_BOOKING_SQL} AND a.booking_date >= :fromDate AND a.booking_date < :toEnd
   GROUP BY a.store_id`;
-// Invoice value (same pricing and "not cancelled" rule as the invoice page)
+// Invoice value (same pricing and "not cancelled / refunded" rule as the invoice page)
 // and CAC (paid, not cancelled / refunded - same as the dashboard).
 const MONTHLY_ITEMS_SQL = `
   SELECT a.store_id,
@@ -451,7 +453,7 @@ const MONTHLY_ITEMS_SQL = `
   INNER JOIN appointment_items ai ON ai.appointment_id = a.id
   LEFT JOIN StoreServices ss ON ai.service_id = ss.id
   LEFT JOIN Combo cb ON ai.combo_id = cb.id
-  WHERE a.booking_date >= :fromDate AND a.booking_date < :toEnd AND a.status != 'cancelled'
+  WHERE a.booking_date >= :fromDate AND a.booking_date < :toEnd AND a.status NOT IN ('cancelled', 'refunded')
   GROUP BY a.store_id`;
 const MONTHLY_PAYOUTS_SQL = `
   SELECT store_id, COALESCE(SUM(amount), 0) AS payout,
@@ -464,7 +466,7 @@ const MONTHLY_SALONS_SQL = `
   SELECT DISTINCT a.store_id
   FROM appointments a
   WHERE a.booking_date >= :fromDate AND a.booking_date < :toEnd
-    AND (${PAID_BOOKING_SQL} OR a.status != 'cancelled')`;
+    AND (${PAID_BOOKING_SQL} OR a.status NOT IN ('cancelled', 'refunded'))`;
 
 // ── Analytics intelligence V2 (AnalyticsIntelligenceV2 page) ──
 // Salon profitability tiers by contribution margin %, and switching-risk
@@ -2156,7 +2158,7 @@ adminDbController.app = {
             LEFT JOIN InvoicePayouts ip
               ON ip.store_id = a.store_id AND ip.invoice_date = DATE(a.booking_date)
             WHERE a.booking_date >= :overdueFrom AND a.booking_date < :today
-              AND a.status != 'cancelled'
+              AND a.status NOT IN ('cancelled', 'refunded')
               AND ip.id IS NULL
             GROUP BY a.store_id, DATE(a.booking_date)
             `,
@@ -4234,7 +4236,7 @@ getBookingsSummaryV2: async (data = {}) => {
         LEFT JOIN StoreServices ss ON ai.service_id = ss.id
         LEFT JOIN Combo cb ON ai.combo_id = cb.id
         WHERE a.${column} >= :fromDate AND a.${column} < :toDateEnd
-          AND a.status <> 'cancelled'
+          AND a.status NOT IN ('cancelled', 'refunded')
           AND (ss.id IS NOT NULL OR cb.id IS NOT NULL)
         `,
         {
@@ -7215,7 +7217,7 @@ verifypartnerdetails: async (data) => {
         INNER JOIN Store d ON a.store_id = d.id
         LEFT JOIN InvoicePayouts ip ON ip.store_id = d.id AND ip.invoice_date = :invoiceDate
         WHERE DATE(a.booking_date) = :invoiceDate
-          AND a.status != 'cancelled'
+          AND a.status NOT IN ('cancelled', 'refunded')
         GROUP BY d.id, d.name, d.phone, d.email, d.whatsapp_number, ip.id, ip.amount, ip.marked_by, ip.paid_at
         ${statusFilter === "completed" ? "HAVING ip.id IS NOT NULL" : ""}
         ${statusFilter === "pending" ? "HAVING ip.id IS NULL" : ""}
@@ -7315,7 +7317,7 @@ verifypartnerdetails: async (data) => {
         LEFT JOIN Slots e ON a.slot_id = e.id
         WHERE a.store_id = :partnerId
           AND DATE(a.booking_date) = :invoiceDate
-          AND a.status != 'cancelled'
+          AND a.status NOT IN ('cancelled', 'refunded')
         ORDER BY a.booking_date ASC, e.\`from\` ASC, a.id ASC
         `,
         {
@@ -13320,7 +13322,7 @@ verifypartnerdetails: async (data) => {
         FROM appointments a
         INNER JOIN Store d ON a.store_id = d.id
         WHERE DATE(a.booking_date) BETWEEN :fromDate AND :toDate
-          AND a.status != 'cancelled'
+          AND a.status NOT IN ('cancelled', 'refunded')
         GROUP BY d.id, d.name, d.phone, d.email, d.whatsapp_number
         ORDER BY d.name ASC
         `,
@@ -13415,7 +13417,7 @@ verifypartnerdetails: async (data) => {
         LEFT JOIN Slots e ON a.slot_id = e.id
         WHERE a.store_id = :partnerId
           AND DATE(a.booking_date) BETWEEN :fromDate AND :toDate
-          AND a.status != 'cancelled'
+          AND a.status NOT IN ('cancelled', 'refunded')
         ORDER BY a.booking_date ASC, e.\`from\` ASC, a.id ASC
         `,
         {
