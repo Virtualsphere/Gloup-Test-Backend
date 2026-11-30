@@ -4428,5 +4428,87 @@ END AS distance
       console.error('searchServices error:', error);
       throw Error.InternalError('Failed to search services');
     }
+  },
+
+  /**
+   * Multi-day slot availability summary for date strip badges ("N left", "Full", "Closed")
+   * and "Next available" recommendation when a day is full/closed.
+   */
+  getStoreSlotSummary: async ({ store_id, from, days = 14, quantity = 1 }) => {
+    try {
+      const safeDays = Math.min(Math.max(parseInt(days, 10) || 14, 1), 31);
+      const start = from ? new Date(`${assertDateOnly(from, "from")}T00:00:00Z`) : new Date();
+      const fromD = toDateOnly(start);
+      const endDate = new Date(start);
+      endDate.setUTCDate(endDate.getUTCDate() + safeDays - 1);
+      const toD = toDateOnly(endDate);
+
+      const [holidayBundle, allSlots, blockedRows, bookedRows] = await Promise.all([
+        userDbController.app.listStoreHolidaysForRange(store_id, fromD, toD),
+        connection.query(
+          `SELECT id, \`from\`, day FROM Slots WHERE store_id = :store_id AND status = 'active' ORDER BY \`from\` ASC`,
+          { replacements: { store_id }, type: Sequelize.QueryTypes.SELECT }
+        ),
+        connection.query(
+          `SELECT slot_id, DATE_FORMAT(blocked_date, '%Y-%m-%d') AS d FROM SlotBlockedDates WHERE store_id = :store_id AND blocked_date BETWEEN :fromD AND :toD`,
+          { replacements: { store_id, fromD, toD }, type: Sequelize.QueryTypes.SELECT }
+        ),
+        connection.query(
+          `SELECT slot_id, DATE_FORMAT(booking_date, '%Y-%m-%d') AS d, COUNT(id) AS cnt FROM appointments WHERE store_id = :store_id AND DATE(booking_date) BETWEEN :fromD AND :toD AND ${SLOT_OCCUPANCY_SQL} GROUP BY slot_id, DATE(booking_date)`,
+          { replacements: { store_id, fromD, toD }, type: Sequelize.QueryTypes.SELECT }
+        ),
+      ]);
+
+      const closedSet = new Set(holidayBundle?.dates || []);
+      const blockedSet = new Set(blockedRows.map((r) => `${r.d}:${r.slot_id}`));
+      const bookedMap = new Map(bookedRows.map((r) => [`${r.d}:${r.slot_id}`, parseInt(r.cnt, 10) || 0]));
+      const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+      const now = new Date();
+      const summary = [];
+      let nextAvailable = null;
+
+      for (let i = 0; i < safeDays; i++) {
+        const cur = new Date(start);
+        cur.setUTCDate(cur.getUTCDate() + i);
+        const ymd = toDateOnly(cur);
+        const dayName = dayNames[cur.getUTCDay()];
+        const isClosed = closedSet.has(ymd);
+
+        if (isClosed) {
+          summary.push({ date: ymd, available_count: 0, is_closed: true });
+          continue;
+        }
+
+        const daySlots = allSlots.filter((s) => !s.day || s.day === dayName);
+        let availableCount = 0;
+        for (const slot of daySlots) {
+          if (blockedSet.has(`${ymd}:${slot.id}`)) continue;
+          const cnt = bookedMap.get(`${ymd}:${slot.id}`) || 0;
+          if (cnt >= quantity) continue;
+
+          // Skip elapsed times for today (IST approximate check using server local time)
+          if (ymd === toDateOnly(now) && slot.from) {
+            const [hh, mm] = String(slot.from).split(":").map(Number);
+            if (!isNaN(hh) && !isNaN(mm)) {
+              const slotDt = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm);
+              if (slotDt <= now) continue;
+            }
+          }
+
+          availableCount++;
+          if (!nextAvailable) {
+            nextAvailable = { date: ymd, time: slot.from };
+          }
+        }
+
+        summary.push({ date: ymd, available_count: availableCount, is_closed: false });
+      }
+
+      return { days: summary, next_available: nextAvailable };
+    } catch (error) {
+      console.error("getStoreSlotSummary error:", error);
+      throw Error.InternalError("Failed to fetch slot summary");
+    }
   }
 }

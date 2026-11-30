@@ -978,18 +978,24 @@ userappmiddleware.user = {
             const rawSlots = await userDbController.app.getSlotStatusData(store_id, date);
 
             const slots = rawSlots.map(slot => {
+                const bookedCount = parseInt(slot.appointment_count) || 0;
+                const remaining = Math.max(0, quantity - bookedCount);
                 let status = 'available';
 
                 if (slot.is_blocked === 1) {
                     status = 'blocked';
-                } else if (parseInt(slot.appointment_count) >= quantity) {
+                } else if (bookedCount >= quantity) {
                     status = 'booked';
                 }
 
                 return {
-                    id : slot.id,
+                    id: slot.id,
                     time: slot.from,
-                    status: status
+                    to: slot.to,
+                    status: status,
+                    capacity: quantity,
+                    remaining: status === 'available' ? remaining : 0,
+                    filling_fast: status === 'available' && quantity > 1 && remaining === 1,
                 };
             });
 
@@ -1001,6 +1007,26 @@ userappmiddleware.user = {
         } catch (error) {
             console.error("Error in getSlotStatusV2 middleware:", error);
             throw Error.SomethingWentWrong();
+        }
+    },
+
+    getStoreSlotSummaryV2: async (store_id, from, days) => {
+        try {
+            let quantity = 1;
+            const getactive = await userDbController.app.getactivechairsubs({ store_id });
+            if (getactive && getactive.quantity) {
+                quantity = parseInt(getactive.quantity, 10) || 1;
+            }
+            return await userDbController.app.getStoreSlotSummary({
+                store_id,
+                from,
+                days,
+                quantity,
+            });
+        } catch (error) {
+            if (error.status) throw error;
+            console.error("Error in getStoreSlotSummaryV2 middleware:", error);
+            throw Error.SomethingWentWrong("Failed to fetch slot summary");
         }
     },
 
