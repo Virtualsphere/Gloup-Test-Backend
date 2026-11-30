@@ -1163,6 +1163,22 @@ export const getStoresByServiceCategory = async (req, res) => {
   }
 };
 
+/**
+ * GET /v2/services/search?q=haircut&lat=...&lng=...&gender=male&category=Hair&page=1&limit=20
+ * Returns individual services matching the query with store info and distance.
+ */
+export const searchServices = async (req, res) => {
+  try {
+    const data = await userappmiddleware.user.searchServices(req);
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    return res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Internal Server Error",
+    });
+  }
+};
+
 // get active coupons version 2
 export const getWelcomeOfferV2 = async (req, res) => {
   try {

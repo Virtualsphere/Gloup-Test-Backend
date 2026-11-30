@@ -3332,4 +3332,35 @@ userappmiddleware.user = {
         }
     },
 
+    /**
+     * Search individual services by name.
+     * Query params: q, lat, lng, gender, category, page, limit
+     */
+    searchServices: async (req) => {
+        try {
+            const q = req.query?.q || req.body?.q || '';
+            if (!q.trim()) throw { status: 400, message: 'q is required' };
+
+            const lat = req.query?.lat != null ? Number(req.query.lat) : null;
+            const lng = req.query?.lng != null ? Number(req.query.lng) : null;
+            const gender = req.query?.gender || req.body?.gender || null;
+            const category = req.query?.category || req.body?.category || null;
+            const page = parseInt(req.query?.page || req.body?.page || '1', 10);
+            const limit = Math.min(parseInt(req.query?.limit || req.body?.limit || '20', 10), 50);
+
+            return await userDbController.app.searchServices({
+                q,
+                lat: lat != null && !isNaN(lat) ? lat : null,
+                lng: lng != null && !isNaN(lng) ? lng : null,
+                gender,
+                category,
+                page,
+                limit,
+            });
+        } catch (error) {
+            if (error.status) throw error;
+            throw Error.SomethingWentWrong(error.message || 'Failed to search services');
+        }
+    },
+
 }

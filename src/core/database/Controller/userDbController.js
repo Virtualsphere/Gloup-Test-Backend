@@ -4330,5 +4330,103 @@ END AS distance
       console.error("addAppointmentItems Error:", error);
       throw Error.InternalError("Failed to add appointment items");
     }
+  },
+
+  /**
+   * Search individual services by name and return them with their store info.
+   * Query params: q, lat, lng, gender, category, page, limit
+   */
+  searchServices: async ({ q, lat, lng, gender, category, page = 1, limit = 20 }) => {
+    try {
+      const offset = (page - 1) * limit;
+      const hasLocation = lat != null && lng != null;
+
+      let distanceSelect = `NULL AS distance_m`;
+      let distanceOrder = ``;
+      if (hasLocation) {
+        distanceSelect = `
+          ST_Distance_Sphere(
+            pa.location,
+            ST_GeomFromText(CONCAT('POINT(', :lng, ' ', :lat, ')'))
+          ) AS distance_m`;
+        distanceOrder = `distance_m ASC,`;
+      }
+
+      let genderClause = ``;
+      if (gender && gender !== 'unisex') {
+        genderClause = `AND (ss.service_for = :gender OR ss.service_for = 'unisex' OR ss.service_for IS NULL)`;
+      }
+
+      let categoryClause = ``;
+      if (category) {
+        categoryClause = `AND sc.name = :category`;
+      }
+
+      const sql = `
+        SELECT
+          ss.id AS service_id,
+          ss.service_name,
+          ss.amount,
+          ss.discounted_amount,
+          ss.duration,
+          ss.service_for,
+          s.id AS store_id,
+          s.name AS store_name,
+          s.images AS store_images,
+          sc.name AS category_name,
+          COALESCE(
+            (SELECT AVG(r.rating) FROM Reviews r WHERE r.store_id = s.id AND r.status = 'active'),
+            0
+          ) AS store_rating,
+          ${distanceSelect}
+        FROM StoreServices ss
+        JOIN Store s ON ss.store_id = s.id
+        LEFT JOIN PartnerAddress pa ON pa.store_id = s.id AND pa.status = 'active'
+        LEFT JOIN Servicecategory sc ON sc.id = ss.service_category
+        WHERE ss.status = 'active'
+          AND s.status = 'active'
+          AND s.completion_status = 'completed'
+          AND ss.service_name LIKE CONCAT('%', :q, '%')
+          ${genderClause}
+          ${categoryClause}
+        ORDER BY ${distanceOrder} ss.priority DESC, ss.amount ASC
+        LIMIT :limit OFFSET :offset
+      `;
+
+      const countSql = `
+        SELECT COUNT(ss.id) AS total
+        FROM StoreServices ss
+        JOIN Store s ON ss.store_id = s.id
+        LEFT JOIN PartnerAddress pa ON pa.store_id = s.id AND pa.status = 'active'
+        LEFT JOIN Servicecategory sc ON sc.id = ss.service_category
+        WHERE ss.status = 'active'
+          AND s.status = 'active'
+          AND s.completion_status = 'completed'
+          AND ss.service_name LIKE CONCAT('%', :q, '%')
+          ${genderClause}
+          ${categoryClause}
+      `;
+
+      const replacements = { q: q || '', limit, offset };
+      if (hasLocation) { replacements.lat = lat; replacements.lng = lng; }
+      if (gender && gender !== 'unisex') replacements.gender = gender;
+      if (category) replacements.category = category;
+
+      const [rows, [countRow]] = await Promise.all([
+        connection.query(sql, {
+          replacements,
+          type: Sequelize.QueryTypes.SELECT,
+        }),
+        connection.query(countSql, {
+          replacements,
+          type: Sequelize.QueryTypes.SELECT,
+        }),
+      ]);
+
+      return { services: rows, total: countRow?.total || 0, page, limit };
+    } catch (error) {
+      console.error('searchServices error:', error);
+      throw Error.InternalError('Failed to search services');
+    }
   }
 }
