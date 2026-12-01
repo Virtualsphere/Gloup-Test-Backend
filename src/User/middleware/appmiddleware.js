@@ -1909,6 +1909,13 @@ userappmiddleware.user = {
             const cancelled = []
 
             for (const item of appoinments) {
+                item.total_amount = Number(item.total_amount ?? 0);
+                item.discounted_amount = Number(item.discounted_amount ?? 0);
+                item.gst = Number(item.gst ?? 0);
+                item.platform_fee = item.platform_fee != null ? Number(item.platform_fee) : 3;
+                if (item.refund_amount != null) {
+                    item.refund_amount = Number(item.refund_amount);
+                }
                 item.booking_code = `GLU-${item.id}`;
                 item.service_pin = String(
                     ((Number(item.id) * 7919 + Number(item.store_id || 1) * 104729) % 9000) + 1000
