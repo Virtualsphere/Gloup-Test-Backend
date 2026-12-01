@@ -28,6 +28,9 @@ export async function setupDatabase() {
     model.refreshAttributes();
   }
   await connection.sync({ force: false });
+  // Tables that only exist as migrations (wallet_topups, webhook events, ...).
+  const { runPendingMigrations } = await import("../../src/core/database/migrator.js");
+  await runPendingMigrations();
   ready = true;
   return { connection, models, redisClient };
 }

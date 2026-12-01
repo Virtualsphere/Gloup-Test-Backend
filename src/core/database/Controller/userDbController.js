@@ -19,6 +19,8 @@ import {
 } from "../../utils/storeHolidays.js";
 import { resolveDiscountedAmount, getActiveCategoryDiscountsMap } from "../../utils/servicePricing.js";
 import { resolveClientPlatform } from "../../utils/appUsageTracker.js";
+import { syncUserLoyaltyStatus } from "../../services/loyalty.js";
+import { expirePendingAppointments as expirePendingAppointmentsJob } from "../../services/appointmentExpiry.js";
 import { bookingLocationSnapshot } from "../../utils/userLocation.js";
 import { BANNER_ORDER, liveBannerWhere } from "../../utils/banners.js";
 
@@ -36,30 +38,6 @@ const SLOT_OCCUPANCY_SQL = `
   )
 `;
 const SLOT_OCCUPANCY_SQL_ALIASED = SLOT_OCCUPANCY_SQL.replace(/\bstatus\b/g, 'a.status').replace(/\bpayment_status\b/g, 'a.payment_status').replace(/\bcreated_at\b/g, 'a.created_at');
-
-// Recomputes User.loyalty_status from the row's current paid_booking_count
-// (single atomic UPDATE, no separate read) — call right after that counter
-// is incremented. Tiers: 0 -> new_user, 1 -> first_booking, 2-4 -> repeat,
-// 5-9 -> loyal, 10+ -> vip.
-async function syncUserLoyaltyStatus(userId, transaction) {
-  await connection.query(
-    `
-    UPDATE \`User\` SET \`loyalty_status\` = CASE
-      WHEN \`paid_booking_count\` <= 0 THEN 'new_user'
-      WHEN \`paid_booking_count\` = 1 THEN 'first_booking'
-      WHEN \`paid_booking_count\` <= 4 THEN 'repeat'
-      WHEN \`paid_booking_count\` <= 9 THEN 'loyal'
-      ELSE 'vip'
-    END
-    WHERE \`id\` = :userId
-    `,
-    {
-      replacements: { userId },
-      type: Sequelize.QueryTypes.UPDATE,
-      transaction,
-    }
-  );
-}
 
 const formatDuration = (duration) => {
   if (!duration) return null;
@@ -2124,46 +2102,7 @@ WHERE S.status = 'active'
   },
   expirePendingAppointments: async () => {
     try {
-      const expired = await connection.query(
-        `
-          SELECT id, user_id, discount_id, is_discounted
-          FROM appointments
-          WHERE payment_status = 'pending'
-            AND status IN ('pending', 'booked')
-            AND created_at < NOW() - INTERVAL 5 MINUTE
-        `,
-        { type: Sequelize.QueryTypes.SELECT }
-      );
-
-      if (!expired.length) {
-        return 0;
-      }
-
-      await connection.query(
-        `
-          UPDATE appointments
-          SET status = 'cancelled',
-              payment_status = 'failed',
-              updated_at = NOW()
-          WHERE payment_status = 'pending'
-            AND status IN ('pending', 'booked')
-            AND created_at < NOW() - INTERVAL 5 MINUTE
-        `,
-        { type: Sequelize.QueryTypes.UPDATE }
-      );
-
-      for (const appointment of expired) {
-        if (appointment.is_discounted && appointment.discount_id) {
-          await userDbController.Models.UsedCoupons.destroy({
-            where: {
-              coupon_id: appointment.discount_id,
-              user_id: appointment.user_id,
-            },
-          });
-        }
-      }
-
-      return expired.length;
+      return await expirePendingAppointmentsJob();
     } catch (error) {
       console.error("expirePendingAppointments error:", error);
       throw Error.SomethingWentWrong();

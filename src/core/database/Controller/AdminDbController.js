@@ -2,6 +2,7 @@ import require from "requirejs";
 import * as Error from "../../errors/ErrorConstant.js";
 import { ApplicationError } from "../../errors/ApplicationError.js";
 import { connection } from "../connection.js";
+import { creditUserWallet } from "../../services/walletService.js";
 import * as Models from "../models/index.js";
 import bcrypt from "bcrypt";
 import { defaultdata } from "../../../../config/config.js";
@@ -5234,7 +5235,7 @@ New Customers: ${result.new_customers_percentage || 0}%, Returning Customers: ${
 
     }
   },
-  addpayouts: async (body, remainig_balance, wallet) => {
+  addpayouts: async (body, remainig_balance, wallet, transaction) => {
     try {
       return await adminDbController.Models.WalletLogs.create({
         date: new Date(),
@@ -5244,7 +5245,7 @@ New Customers: ${result.new_customers_percentage || 0}%, Returning Customers: ${
         user_id: body.store_id,
         payment_sucssess: 'sucssess',
         updated_at: new Date(),
-      })
+      }, { transaction })
     } catch (error) {
       throw Error.SomethingWentWrong("Failed to add payouts");
     }
@@ -6355,20 +6356,14 @@ updateRefundBookingStatus: async ({ body, user }) => {
       }
 
       if (walletPaid && booking.user_id) {
-        await adminDbController.Models.User.increment(
-          { wallet: refundAmount },
-          { where: { id: booking.user_id }, transaction }
-        );
-        await adminDbController.Models.user_transaction_logs.create(
-          {
-            user_id: booking.user_id,
-            transaction_amount: refundAmount,
-            type: "credit",
-            description: `Refund for booking #${booking.id}`,
-            date: new Date(),
-          },
-          { transaction }
-        );
+        // Atomic credit + ledger row in the refund transaction (also clears the
+        // user cache so the new balance shows up immediately).
+        await creditUserWallet({
+          userId: booking.user_id,
+          amount: refundAmount,
+          description: `Refund for booking #${booking.id}`,
+          transaction,
+        });
       }
 
       await closeRefundRequests(booking.id, transaction);
