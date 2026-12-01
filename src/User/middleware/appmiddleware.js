@@ -3088,7 +3088,11 @@ userappmiddleware.user = {
 
             const couponsWithUsage = await Promise.all(couponPromises);
 
+            const now = new Date();
             const filteredCoupons = couponsWithUsage.filter(coupon => {
+                if (coupon.end_date && new Date(coupon.end_date) < now) {
+                    return false;
+                }
                 const limit = Number(coupon.usage_limit);
                 if (!isNaN(limit) && limit > 0) {
                     return coupon.used_count < limit;

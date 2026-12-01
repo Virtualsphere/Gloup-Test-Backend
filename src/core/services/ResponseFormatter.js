@@ -846,14 +846,13 @@ export function formatCouponResponse(coupons = []) {
   return coupons.map((coupon) => ({
     id: coupon.id,
     code: coupon.code,
-    // description: coupon.description,
+    description: coupon.description || null,
     discountType: coupon.discount_type,
     discountValue: Number(coupon.discount_value),
-    // minOrderValue: Number(coupon.min_order_value),
-    // maxDiscountAmount: Number(coupon.max_discount_amount),
-    // expiryDate: coupon.expiry_date,
-    // usageLimit: Number(coupon.usage_limit),
-    // usedCount: Number(coupon.used_count || 0)
+    expiryDate: coupon.end_date || null,
+    startDate: coupon.start_date || null,
+    usageLimit: Number(coupon.usage_limit || 0),
+    usedCount: Number(coupon.used_count || 0),
   }));
 }
 
