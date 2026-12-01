@@ -2,6 +2,7 @@ import { Sequelize } from "sequelize";
 import { connection } from "../database/connection.js";
 import * as Models from "../database/models/index.js";
 import { syncUserLoyaltyStatus } from "./loyalty.js";
+import { SLOT_OCCUPANCY_SQL } from "./slotOccupancy.js";
 import { creditStoreWallet } from "./walletService.js";
 import { invalidateUserCache } from "../utils/userCache.js";
 
@@ -67,9 +68,7 @@ export async function finalizeBookingPayment(
             const [{ cnt }] = await q(
                 `SELECT COUNT(id) AS cnt FROM appointments
                  WHERE store_id = :store AND slot_id = :slot AND DATE(booking_date) = DATE(:date) AND id <> :id
-                   AND (status IN ('confirmed','completed')
-                        OR (status = 'booked' AND payment_status IN ('success','sucssess'))
-                        OR (payment_status = 'pending' AND created_at >= NOW() - INTERVAL 5 MINUTE))`,
+                   AND ${SLOT_OCCUPANCY_SQL}`,
                 { store: appointment.store_id, slot: appointment.slot_id, date: appointment.booking_date, id: appointment.id },
                 t
             );

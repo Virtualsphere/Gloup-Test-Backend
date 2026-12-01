@@ -16,6 +16,7 @@ import { creditUserWallet, debitUserWallet, debitUpToUserWallet, InsufficientFun
 import { creditVerifiedTopUp, registerTopUpOrder, TopUpError } from "../../core/services/walletTopupService.js";
 import { verifyPayment } from "../../core/services/razorpayVerify.js";
 import { finalizeBookingPayment } from "../../core/services/bookingPaymentService.js";
+import { withBookingReservation, SlotFullError, SlotNotFoundError, CouponLimitError } from "../../core/services/bookingGuards.js";
 import axios from "axios";
 import { formatNearbyStores, formatSalonList, formatTopSalons, formatSalonResponse, formatCouponResponse, formatWelcomeOffer, formatReviewListV2 } from "../../core/services/ResponseFormatter.js";
 import { broadcastNewBooking } from "../../core/utils/sseManager.js";
@@ -1452,6 +1453,7 @@ userappmiddleware.user = {
                 );
             }
 
+            let slotCapacity = 1;
             if (slot_id) {
                 const slotBlocked =
                     await userDbController.app.isSlotBlockedOnDate(
@@ -1472,6 +1474,8 @@ userappmiddleware.user = {
                 if (getactive && getactive.quantity) {
                     quantity = parseInt(getactive.quantity, 10) || 1;
                 }
+                slotCapacity = quantity;
+                // Fast-fail only; the authoritative check runs under a slot lock below.
                 const occupied =
                     await userDbController.app.countOccupyingAppointmentsForSlot(
                         resolvedStoreId,
@@ -1488,11 +1492,13 @@ userappmiddleware.user = {
 
             let finalTotal = calculatedSubTotal;
             let couponDiscountApplied = 0;
+            let couponUsageLimit = 0;
 
             // Handle Discount
             if (is_discounted && discount_id) {
                 const discount = await userDbController.app.getdiscount(discount_id);
                 if (discount) {
+                    couponUsageLimit = Number(discount.usage_limit) || 0;
                     const usageCount = await userDbController.app.getCouponUsageCountv2(discount_id, user.id);
                     if (discount.usage_limit > 0 && usageCount >= discount.usage_limit) {
                         throw Error.SomethingWentWrong("Coupon usage limit exceeded");
@@ -1526,9 +1532,7 @@ userappmiddleware.user = {
             });
             razorpayOrderId = rzpOrder.id;
 
-            transaction = await connection.transaction();
-
-            // 2. Handle Guest Booking
+            // 2. Handle Guest Booking (before the transaction: keep the slot lock short)
             let actualGuestId = guest_id;
             if (booking_for !== "myself" && !guest_id && guest_name) {
                 const cleanGuestPhone = normalizeIndianMobileNumber(guest_phone);
@@ -1540,62 +1544,86 @@ userappmiddleware.user = {
                 }, user.id);
                 actualGuestId = newGuest.id;
             }
+            const bookingLocation = await userDbController.app.getBookingLocationSnapshot(user.id, resolvedStoreId);
 
-            // 3. Create Appointment
-            const appointmentData = {
-                store_id: resolvedStoreId,
-                user_id: user.id,
-                booking_date: booking_date,
-                amount: totalWithTaxes,
-                slot_id: slot_id, // Assuming it maps to BIGINT or handled by DB
-                is_combo: is_combo,
-                profesional_id: professional_id,
-                razorpay_id: razorpayOrderId,
-                payment_status: paymentStatus,
-                is_wallet: is_wallet,
-                is_discounted: is_discounted,
-                discounted_amount: finalTotal,
-                discount_id: discount_id,
-                gst: 5,
-                platform_fee: platformFeeAmount,
-                status: "booked",
-                booking_for: booking_for || "myself",
-                guest_id: actualGuestId,
-                customer_name: contact.name,
-                customer_phone: contact.phone,
-                customer_email: contact.email,
-                created_at: new Date(),
-                updated_at: new Date()
-            };
+            // Slot capacity and coupon limits are enforced under row locks in the
+            // same transaction that inserts the booking (no check-then-act gap).
+            const appointment = await withBookingReservation(
+                {
+                    userId: user.id,
+                    storeId: resolvedStoreId,
+                    slotId: slot_id || null,
+                    date: booking_date,
+                    capacity: slotCapacity,
+                    couponId: is_discounted && discount_id ? discount_id : null,
+                    usageLimit: couponUsageLimit,
+                },
+                async (txn) => {
+                    // 3. Create Appointment
+                    const appointmentData = {
+                        store_id: resolvedStoreId,
+                        user_id: user.id,
+                        booking_date: booking_date,
+                        amount: totalWithTaxes,
+                        slot_id: slot_id, // Assuming it maps to BIGINT or handled by DB
+                        is_combo: is_combo,
+                        profesional_id: professional_id,
+                        razorpay_id: razorpayOrderId,
+                        payment_status: paymentStatus,
+                        is_wallet: is_wallet,
+                        is_discounted: is_discounted,
+                        discounted_amount: finalTotal,
+                        discount_id: discount_id,
+                        gst: 5,
+                        platform_fee: platformFeeAmount,
+                        status: "booked",
+                        booking_for: booking_for || "myself",
+                        guest_id: actualGuestId,
+                        customer_name: contact.name,
+                        customer_phone: contact.phone,
+                        customer_email: contact.email,
+                        created_at: new Date(),
+                        updated_at: new Date()
+                    };
 
-            const appointment = await userDbController.app.createOrderV2(appointmentData, transaction);
+                    const appointment = await userDbController.app.createOrderV2(appointmentData, txn, bookingLocation);
 
-            // 4. Add Items
-            const items = [];
-            resolvedDbServices.forEach(s => {
-                items.push({
-                    appointment_id: appointment.id,
-                    service_id: s.id,
-                    service_amount: (s.discounted_amount > 0 ? s.discounted_amount : s.amount),
-                    list_amount: s.amount,
-                    is_important: !!s.important
-                });
+                    // 4. Add Items
+                    const items = [];
+                    resolvedDbServices.forEach(s => {
+                        items.push({
+                            appointment_id: appointment.id,
+                            service_id: s.id,
+                            service_amount: (s.discounted_amount > 0 ? s.discounted_amount : s.amount),
+                            list_amount: s.amount,
+                            is_important: !!s.important
+                        });
+                    });
+                    dbCombos.forEach(c => {
+                        items.push({
+                            appointment_id: appointment.id,
+                            combo_id: c.id,
+                            service_amount: c.amount,
+                            list_amount: c.amount
+                        });
+                    });
+
+                    if (items.length > 0) {
+                        await userDbController.app.addAppointmentItemsV2(items, txn);
+                    }
+
+                    return appointment;
+                }
+            ).catch((error) => {
+                // Same messages the pre-checks use, so the app sees no difference.
+                if (error instanceof SlotFullError || error instanceof SlotNotFoundError) {
+                    throw Error.BadRequest(error.message);
+                }
+                if (error instanceof CouponLimitError) {
+                    throw Error.SomethingWentWrong(error.message);
+                }
+                throw error;
             });
-            dbCombos.forEach(c => {
-                items.push({
-                    appointment_id: appointment.id,
-                    combo_id: c.id,
-                    service_amount: c.amount,
-                    list_amount: c.amount
-                });
-            });
-
-            if (items.length > 0) {
-                await userDbController.app.addAppointmentItemsV2(items, transaction);
-            }
-
-
-            await transaction.commit();
 
             return {
                 order_id: appointment.id,
@@ -1603,7 +1631,7 @@ userappmiddleware.user = {
                 amount: totalWithTaxes,
                 currency: "INR",
                 booking_date: booking_date,
-                status: appointmentData.status,
+                status: "booked",
                 pricing: {
                     subtotal: calculatedSubTotal,
                     coupon_discount: couponDiscountApplied,

@@ -20,6 +20,7 @@ import {
 import { resolveDiscountedAmount, getActiveCategoryDiscountsMap } from "../../utils/servicePricing.js";
 import { resolveClientPlatform } from "../../utils/appUsageTracker.js";
 import { syncUserLoyaltyStatus } from "../../services/loyalty.js";
+import { SLOT_OCCUPANCY_SQL, SLOT_OCCUPANCY_SQL_ALIASED } from "../../services/slotOccupancy.js";
 import { expirePendingAppointments as expirePendingAppointmentsJob } from "../../services/appointmentExpiry.js";
 import { bookingLocationSnapshot } from "../../utils/userLocation.js";
 import { BANNER_ORDER, liveBannerWhere } from "../../utils/banners.js";
@@ -30,15 +31,6 @@ var randomize = require('randomatic');
 
 // Slot is occupied when paid, or unpaid checkout is still within the 5-minute hold.
 // Uses payment_status (not status='pending') so production DB enum needs no migration.
-const SLOT_OCCUPANCY_SQL = `
-  (
-    status IN ('confirmed', 'completed')
-    OR (status = 'booked' AND payment_status IN ('success', 'sucssess'))
-    OR (payment_status = 'pending' AND created_at >= NOW() - INTERVAL 5 MINUTE)
-  )
-`;
-const SLOT_OCCUPANCY_SQL_ALIASED = SLOT_OCCUPANCY_SQL.replace(/\bstatus\b/g, 'a.status').replace(/\bpayment_status\b/g, 'a.payment_status').replace(/\bcreated_at\b/g, 'a.created_at');
-
 const formatDuration = (duration) => {
   if (!duration) return null;
 
@@ -4322,10 +4314,14 @@ END AS distance
     }
   },
 
-  createOrderV2: async (orderData, transaction) => {
+  // Resolved separately so the booking transaction (and its slot lock) is not
+  // held open while this extra lookup runs.
+  getBookingLocationSnapshot: async (userId, storeId) => bookingLocationSnapshot(userId, storeId),
+
+  createOrderV2: async (orderData, transaction, location = undefined) => {
     try {
-      const location = await bookingLocationSnapshot(orderData.user_id, orderData.store_id);
-      return await userDbController.Models.appointments.create({ ...orderData, ...location }, { transaction });
+      const snapshot = location !== undefined ? location : await bookingLocationSnapshot(orderData.user_id, orderData.store_id);
+      return await userDbController.Models.appointments.create({ ...orderData, ...snapshot }, { transaction });
     } catch (error) {
       console.error("createOrderV2 Error:", error);
       throw Error.InternalError("Failed to create order: " + (error.message || error));
