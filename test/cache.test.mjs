@@ -71,3 +71,14 @@ test("leader lock: a failing job still releases the lock", async () => {
   assert.equal(next.ran, true);
   assert.equal(next.result, "ok");
 });
+
+test("leader lock with release:false holds until the TTL (one runner per cron tick)", async () => {
+  const name = `h${Date.now()}`;
+  const first = await withLeaderLock(name, 400, async () => "a", { release: false });
+  assert.equal(first.ran, true);
+  const second = await withLeaderLock(name, 400, async () => "b", { release: false });
+  assert.equal(second.ran, false, "an instance whose tick is a few ms later must not re-run it");
+  await new Promise((r) => setTimeout(r, 450));
+  const third = await withLeaderLock(name, 400, async () => "c", { release: false });
+  assert.equal(third.ran, true, "next tick, after the TTL, runs again");
+});

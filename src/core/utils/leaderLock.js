@@ -11,9 +11,14 @@ import redisClient from "../database/redisClient.js";
  *   that is exactly today's behaviour, and a missed cron is worse than a rare
  *   duplicate.
  *
+ * `release` (default true) deletes the lock when the job finishes. Cron uses `release: false`:
+ * instances' ticks are a few ms apart, so a lock freed the moment the first instance finishes
+ * would let a slightly later instance run the same tick again. Held until its TTL, exactly one
+ * instance runs per tick.
+ *
  * @returns {Promise<{ran: boolean, result?: any}>}
  */
-export async function withLeaderLock(name, ttlMs, fn) {
+export async function withLeaderLock(name, ttlMs, fn, { release = true } = {}) {
     const key = `lock:cron:${name}`;
     const token = crypto.randomUUID();
 
@@ -33,7 +38,7 @@ export async function withLeaderLock(name, ttlMs, fn) {
         const result = await fn();
         return { ran: true, result };
     } finally {
-        if (redisClient?.isOpen) {
+        if (release && redisClient?.isOpen) {
             try {
                 // Compare-and-delete in one step.
                 await redisClient.eval(
