@@ -1,6 +1,8 @@
 import require from "requirejs";
 import * as Error from "../../errors/ErrorConstant.js";
-import { connection } from "../connection.js";
+import { connection, runRead } from "../connection.js";
+import { cacheAside } from "../../utils/cache.js";
+import { overlayFavourites } from "../../services/favouritesOverlay.js";
 import * as Models from "../models/index.js";
 import { deleteuser, gettransactions, validatecoupon } from "../../../User/controller/userappcontroller.js";
 import { getdeviceId } from "../../../User/controller/userauthcontroller.js";
@@ -2504,228 +2506,227 @@ WHERE S.status = 'active'
     hasOffers = false
   }) => {
     const filterKey = `${sort}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}`;
-    const cacheKey = `nearby_v7_${parseFloat(latitude).toFixed(3)}_${parseFloat(longitude).toFixed(3)}_${gender||'all'}_${radius}_${limit}_${page}_${filterKey}`;
-    const cached = await redisClient.get(cacheKey);
-    if (cached) return JSON.parse(cached);
+    const cacheKey = `nearby_v8_${parseFloat(latitude).toFixed(3)}_${parseFloat(longitude).toFixed(3)}_${gender||'all'}_${radius}_${limit}_${page}_${filterKey}`;
 
-    const offset = (page - 1) * limit;
-    const earthRadiusKm = 6371;
+    // The cached value is shared by everyone near this spot: it holds no
+    // per-user data. `isFavorite` is overlaid for the caller below.
+    const shared = await cacheAside(cacheKey, 120, async () => {
+      const offset = (page - 1) * limit;
+      const earthRadiusKm = 6371;
 
-    const lat = parseFloat(latitude);
-    const lng = parseFloat(longitude);
-    const radiusKm = parseFloat(radius);
-    const radiusInMeters = radiusKm * 1000;
+      const lat = parseFloat(latitude);
+      const lng = parseFloat(longitude);
+      const radiusKm = parseFloat(radius);
+      const radiusInMeters = radiusKm * 1000;
 
-    // Latitude delta
-    const latDelta = (radiusKm / earthRadiusKm) * (180 / Math.PI);
+      // Latitude delta
+      const latDelta = (radiusKm / earthRadiusKm) * (180 / Math.PI);
 
-    // Longitude delta (adjusted by latitude)
-    const lngDelta =
-      (radiusKm / earthRadiusKm) *
-      (180 / Math.PI) /
-      Math.cos((lat * Math.PI) / 180);
+      // Longitude delta (adjusted by latitude)
+      const lngDelta =
+        (radiusKm / earthRadiusKm) *
+        (180 / Math.PI) /
+        Math.cos((lat * Math.PI) / 180);
 
-    const minLat = lat - latDelta;
-    const maxLat = lat + latDelta;
-    const minLng = lng - lngDelta;
-    const maxLng = lng + lngDelta;
+      const minLat = lat - latDelta;
+      const maxLat = lat + latDelta;
+      const minLng = lng - lngDelta;
+      const maxLng = lng + lngDelta;
 
-    const replacements = {
-      latitude: lat,
-      longitude: lng,
-      user_id,
-      minLat,
-      maxLat,
-      minLng,
-      maxLng,
-      radiusInMeters,
-      limit,
-      offset
-    };
+      const replacements = {
+        latitude: lat,
+        longitude: lng,
+        user_id,
+        minLat,
+        maxLat,
+        minLng,
+        maxLng,
+        radiusInMeters,
+        limit,
+        offset
+      };
 
-    const genderCondition = storeGenderWhereSql("S.store_type", gender);
+      const genderCondition = storeGenderWhereSql("S.store_type", gender);
 
-    // Optional filters (Figma 06 "Filters and sorting"). Each is a no-op when unset.
-    let filterSql = "";
-    if (minRating != null && !isNaN(Number(minRating))) {
-      filterSql += " AND IFNULL(R.rating_avg, 0) >= :minRating";
-      replacements.minRating = Number(minRating);
-    }
-    if (minPrice != null && !isNaN(Number(minPrice))) {
-      filterSql += " AND SS.servicePrice >= :minPrice";
-      replacements.minPrice = Number(minPrice);
-    }
-    if (maxPrice != null && !isNaN(Number(maxPrice))) {
-      filterSql += " AND SS.servicePrice <= :maxPrice";
-      replacements.maxPrice = Number(maxPrice);
-    }
-    if (hasOffers) {
-      filterSql += " AND SS.hasOffer = 1";
-    }
-    const orderSql = {
-      rating: "rating DESC, distance ASC",
-      price_asc: "SS.servicePrice ASC, distance ASC",
-      price_desc: "SS.servicePrice DESC, distance ASC",
-      distance: "distance ASC",
-    }[sort] || "distance ASC";
+      // Optional filters (Figma 06 "Filters and sorting"). Each is a no-op when unset.
+      let filterSql = "";
+      if (minRating != null && !isNaN(Number(minRating))) {
+        filterSql += " AND IFNULL(R.rating_avg, 0) >= :minRating";
+        replacements.minRating = Number(minRating);
+      }
+      if (minPrice != null && !isNaN(Number(minPrice))) {
+        filterSql += " AND SS.servicePrice >= :minPrice";
+        replacements.minPrice = Number(minPrice);
+      }
+      if (maxPrice != null && !isNaN(Number(maxPrice))) {
+        filterSql += " AND SS.servicePrice <= :maxPrice";
+        replacements.maxPrice = Number(maxPrice);
+      }
+      if (hasOffers) {
+        filterSql += " AND SS.hasOffer = 1";
+      }
+      const orderSql = {
+        rating: "rating DESC, distance ASC",
+        price_asc: "SS.servicePrice ASC, distance ASC",
+        price_desc: "SS.servicePrice DESC, distance ASC",
+        distance: "distance ASC",
+      }[sort] || "distance ASC";
 
-    const sql = `
-SELECT 
-    S.id,
-    S.name,
-    S.images,
-    S.logo,
-    S.salon_image,
-    S.is_premium,
-    S.store_type,
+      const sql = `
+  SELECT 
+      S.id,
+      S.name,
+      S.images,
+      S.logo,
+      S.salon_image,
+      S.is_premium,
+      S.store_type,
 
-    PA.latitude,
-    PA.longitude,
+      PA.latitude,
+      PA.longitude,
 
-    ST_Distance_Sphere(
-        PA.location,
-        POINT(:longitude, :latitude)
-    ) / 1000 AS distance,
+      ST_Distance_Sphere(
+          PA.location,
+          POINT(:longitude, :latitude)
+      ) / 1000 AS distance,
 
-    IFNULL(R.rating_avg, 0) AS rating,
-    IFNULL(R.review_count, 0) AS reviewCount,
+      IFNULL(R.rating_avg, 0) AS rating,
+      IFNULL(R.review_count, 0) AS reviewCount,
 
-    SS.servicePrice,
-    SS.serviceName,
-    SS.categories,
-    SS.servicesList,
+      SS.servicePrice,
+      SS.serviceName,
+      SS.categories,
+      SS.servicesList,
 
-    L.languageCodes,
+      L.languageCodes,
 
-    PA.addressLine1,
-    PA.addressLine2,
-    PA.district,
-    PA.city,
-    PA.area,
-    PA.zipcode,
+      PA.addressLine1,
+      PA.addressLine2,
+      PA.district,
+      PA.city,
+      PA.area,
+      PA.zipcode,
 
-    IF(F.store_id IS NULL, 0, 1) AS isFavorite
+      0 AS isFavorite
 
-FROM Store S
+  FROM Store S
 
-JOIN PartnerAddress PA 
-    ON PA.store_id = S.id
-    AND PA.status = 'active'
+  JOIN PartnerAddress PA 
+      ON PA.store_id = S.id
+      AND PA.status = 'active'
 
-LEFT JOIN (
-    SELECT store_id, AVG(rating) AS rating_avg, COUNT(id) AS review_count 
-    FROM Reviews WHERE status = 'active' GROUP BY store_id
-) R ON R.store_id = S.id
+  LEFT JOIN (
+      SELECT store_id, AVG(rating) AS rating_avg, COUNT(id) AS review_count 
+      FROM Reviews WHERE status = 'active' GROUP BY store_id
+  ) R ON R.store_id = S.id
 
-LEFT JOIN (
-    SELECT ss.store_id, 
-           COALESCE(
-             MIN(CASE WHEN ss.important = 1 THEN ss.discounted_amount END),
-             MIN(ss.discounted_amount)
-           ) AS servicePrice, 
-           COALESCE(
-             SUBSTRING_INDEX(
-               GROUP_CONCAT(
-                 CASE WHEN ss.important = 1 THEN ss.service_name END
-                 ORDER BY ss.discounted_amount ASC SEPARATOR '||'
-               ), '||', 1
-             ),
-             SUBSTRING_INDEX(
-               GROUP_CONCAT(
-                 ss.service_name
-                 ORDER BY ss.discounted_amount ASC SEPARATOR '||'
-               ), '||', 1
-             )
-           ) AS serviceName,
-           GROUP_CONCAT(DISTINCT sc.name) AS categories,
-           MAX(ss.amount > ss.discounted_amount) AS hasOffer,
-           CONCAT(
-             '[',
-             GROUP_CONCAT(
-               JSON_OBJECT(
-                 'name', ss.service_name,
-                 'price', ss.amount,
-                 'discountedPrice', ss.discounted_amount,
-                 'important', ss.important
+  LEFT JOIN (
+      SELECT ss.store_id, 
+             COALESCE(
+               MIN(CASE WHEN ss.important = 1 THEN ss.discounted_amount END),
+               MIN(ss.discounted_amount)
+             ) AS servicePrice, 
+             COALESCE(
+               SUBSTRING_INDEX(
+                 GROUP_CONCAT(
+                   CASE WHEN ss.important = 1 THEN ss.service_name END
+                   ORDER BY ss.discounted_amount ASC SEPARATOR '||'
+                 ), '||', 1
+               ),
+               SUBSTRING_INDEX(
+                 GROUP_CONCAT(
+                   ss.service_name
+                   ORDER BY ss.discounted_amount ASC SEPARATOR '||'
+                 ), '||', 1
                )
-               ORDER BY ss.important DESC, ss.priority DESC, ss.discounted_amount ASC
-             ),
-             ']'
-           ) AS servicesList
-    FROM StoreServices ss
-    LEFT JOIN Servicecategory sc ON sc.id = ss.service_category
-    WHERE ss.status = 'active'
-    GROUP BY ss.store_id
-) SS ON SS.store_id = S.id
+             ) AS serviceName,
+             GROUP_CONCAT(DISTINCT sc.name) AS categories,
+             MAX(ss.amount > ss.discounted_amount) AS hasOffer,
+             CONCAT(
+               '[',
+               GROUP_CONCAT(
+                 JSON_OBJECT(
+                   'name', ss.service_name,
+                   'price', ss.amount,
+                   'discountedPrice', ss.discounted_amount,
+                   'important', ss.important
+                 )
+                 ORDER BY ss.important DESC, ss.priority DESC, ss.discounted_amount ASC
+               ),
+               ']'
+             ) AS servicesList
+      FROM StoreServices ss
+      LEFT JOIN Servicecategory sc ON sc.id = ss.service_category
+      WHERE ss.status = 'active'
+      GROUP BY ss.store_id
+  ) SS ON SS.store_id = S.id
 
-LEFT JOIN (
-    SELECT sl.store_id, GROUP_CONCAT(DISTINCT l.code) AS languageCodes
-    FROM StoreLanguages sl
-    JOIN Languages l ON l.id = sl.language_id AND l.status = 'active'
-    GROUP BY sl.store_id
-) L ON L.store_id = S.id
+  LEFT JOIN (
+      SELECT sl.store_id, GROUP_CONCAT(DISTINCT l.code) AS languageCodes
+      FROM StoreLanguages sl
+      JOIN Languages l ON l.id = sl.language_id AND l.status = 'active'
+      GROUP BY sl.store_id
+  ) L ON L.store_id = S.id
 
-LEFT JOIN Favourites F
-    ON F.store_id = S.id
-    AND F.user_id = :user_id
-    AND F.status = 'active'
+  WHERE 
+      S.status = 'active'
+      AND S.completion_status = 'completed'
+      ${genderCondition}
+      ${filterSql}
 
-WHERE 
-    S.status = 'active'
-    AND S.completion_status = 'completed'
-    ${genderCondition}
-    ${filterSql}
+      -- 1️⃣ Bounding box filter (fast)
+      AND PA.latitude BETWEEN :minLat AND :maxLat
+      AND PA.longitude BETWEEN :minLng AND :maxLng
 
-    -- 1️⃣ Bounding box filter (fast)
-    AND PA.latitude BETWEEN :minLat AND :maxLat
-    AND PA.longitude BETWEEN :minLng AND :maxLng
+      -- 2️⃣ Exact geo filter (precise)
+      AND ST_Distance_Sphere(
+          PA.location,
+          POINT(:longitude, :latitude)
+      ) <= :radiusInMeters
 
-    -- 2️⃣ Exact geo filter (precise)
-    AND ST_Distance_Sphere(
-        PA.location,
-        POINT(:longitude, :latitude)
-    ) <= :radiusInMeters
+  ORDER BY ${orderSql}
 
-ORDER BY ${orderSql}
+  LIMIT :limit OFFSET :offset
+  `;
 
-LIMIT :limit OFFSET :offset
-`;
+      const countSql = `
+  SELECT COUNT(DISTINCT S.id) as total
+  FROM Store S
+  JOIN PartnerAddress PA ON PA.store_id = S.id AND PA.status = 'active'
+  LEFT JOIN (
+      SELECT store_id, AVG(rating) AS rating_avg FROM Reviews WHERE status = 'active' GROUP BY store_id
+  ) R ON R.store_id = S.id
+  LEFT JOIN (
+      SELECT ss.store_id,
+             COALESCE(
+               MIN(CASE WHEN ss.important = 1 THEN ss.discounted_amount END),
+               MIN(ss.discounted_amount)
+             ) AS servicePrice,
+             MAX(ss.amount > ss.discounted_amount) AS hasOffer
+      FROM StoreServices ss
+      WHERE ss.status = 'active'
+      GROUP BY ss.store_id
+  ) SS ON SS.store_id = S.id
+  WHERE S.status = 'active'
+  AND S.completion_status = 'completed'
+  ${genderCondition}
+  ${filterSql}
+  AND PA.latitude BETWEEN :minLat AND :maxLat
+  AND PA.longitude BETWEEN :minLng AND :maxLng
+  AND PA.latitude BETWEEN :minLat AND :maxLat
+  AND PA.longitude BETWEEN :minLng AND :maxLng
+  AND ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude)) <= :radiusInMeters
+  `;
 
-    const countSql = `
-SELECT COUNT(DISTINCT S.id) as total
-FROM Store S
-JOIN PartnerAddress PA ON PA.store_id = S.id AND PA.status = 'active'
-LEFT JOIN (
-    SELECT store_id, AVG(rating) AS rating_avg FROM Reviews WHERE status = 'active' GROUP BY store_id
-) R ON R.store_id = S.id
-LEFT JOIN (
-    SELECT ss.store_id,
-           COALESCE(
-             MIN(CASE WHEN ss.important = 1 THEN ss.discounted_amount END),
-             MIN(ss.discounted_amount)
-           ) AS servicePrice,
-           MAX(ss.amount > ss.discounted_amount) AS hasOffer
-    FROM StoreServices ss
-    WHERE ss.status = 'active'
-    GROUP BY ss.store_id
-) SS ON SS.store_id = S.id
-WHERE S.status = 'active'
-AND S.completion_status = 'completed'
-${genderCondition}
-${filterSql}
-AND PA.latitude BETWEEN :minLat AND :maxLat
-AND PA.longitude BETWEEN :minLng AND :maxLng
-AND ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude)) <= :radiusInMeters
-`;
+      const [stores, totalResult] = await Promise.all([
+        runRead(sql, { replacements, type: Sequelize.QueryTypes.SELECT }),
+        runRead(countSql, { replacements, type: Sequelize.QueryTypes.SELECT })
+      ]);
 
-    const [stores, totalResult] = await Promise.all([
-      connection.query(sql, { replacements, type: Sequelize.QueryTypes.SELECT }),
-      connection.query(countSql, { replacements, type: Sequelize.QueryTypes.SELECT })
-    ]);
+      return { rawData: stores, totalRecords: totalResult[0]?.total || 0 };
+    });
 
-    const result = { rawData: stores, totalRecords: totalResult[0]?.total || 0 };
-    await redisClient.setEx(cacheKey, 120, JSON.stringify(result));
-    return result;
+    return { ...shared, rawData: await overlayFavourites(shared.rawData, user_id) };
   },
   getAllSalons: async ({
     page = 1,
@@ -2744,226 +2745,223 @@ AND ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude)) <= :radiusInMe
     maxDistance = null
   }) => {
     const filterKey = `${sort ?? ''}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}_${maxDistance ?? ''}`;
-    const cacheKey = `salons_v9_${page}_${limit}_${gender||''}_${category||''}_${search||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
-    const cached = await redisClient.get(cacheKey);
-    if (cached) return JSON.parse(cached);
+    const cacheKey = `salons_v10_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
 
-    const offset = (page - 1) * limit;
+    // Shared cache without per-user data (see getNearbyStoresv2). Free-text
+    // search keys are unbounded, so they bypass the cache instead of filling Redis.
+    const shared = await cacheAside(cacheKey, 120, async () => {
+      const offset = (page - 1) * limit;
 
-    const replacements = { limit, offset, userId };
+      const replacements = { limit, offset, userId };
 
-    const conditions = ["S.status = 'active'", "S.completion_status = 'completed'"];
+      const conditions = ["S.status = 'active'", "S.completion_status = 'completed'"];
 
-    const genderCondition = storeGenderCondition("S.store_type", gender);
-    if (genderCondition) {
-      conditions.push(genderCondition);
-    }
+      const genderCondition = storeGenderCondition("S.store_type", gender);
+      if (genderCondition) {
+        conditions.push(genderCondition);
+      }
 
-    // ✅ Search filter
-    if (search) {
-      conditions.push(`
-      (S.name LIKE :search OR S.id IN (
-        SELECT store_id FROM StoreServices 
-        WHERE service_name LIKE :search AND status = 'active'
-      ))
-    `);
-      replacements.search = `%${search}%`;
-    }
+      // ✅ Search filter
+      if (search) {
+        conditions.push(`
+        (S.name LIKE :search OR S.id IN (
+          SELECT store_id FROM StoreServices 
+          WHERE service_name LIKE :search AND status = 'active'
+        ))
+      `);
+        replacements.search = `%${search}%`;
+      }
 
-    // ✅ Category filter
-    if (category) {
-      conditions.push(`EXISTS (
-        SELECT 1 FROM StoreServices ss_filter 
-        WHERE ss_filter.store_id = S.id 
-          AND ss_filter.service_category = :category 
-          AND ss_filter.status = 'active'
-      )`);
-      replacements.category = category;
-    }
+      // ✅ Category filter
+      if (category) {
+        conditions.push(`EXISTS (
+          SELECT 1 FROM StoreServices ss_filter 
+          WHERE ss_filter.store_id = S.id 
+            AND ss_filter.service_category = :category 
+            AND ss_filter.status = 'active'
+        )`);
+        replacements.category = category;
+      }
 
-    // ✅ ALWAYS JOIN address (important)
-    let addressJoin = `
-    LEFT JOIN PartnerAddress PA 
-    ON PA.store_id = S.id AND PA.status = 'active'
-  `;
-
-    let distanceSelect = 'NULL AS distance';
-
-    // ✅ GEO LOGIC (NO FILTER — ONLY SORTING)
-    if (lat && lng) {
-      replacements.latitude = lat;
-      replacements.longitude = lng;
-
-      distanceSelect = `
-      ST_Distance_Sphere(
-        PA.location,
-        POINT(:longitude, :latitude)
-      ) / 1000 AS distance
+      // ✅ ALWAYS JOIN address (important)
+      let addressJoin = `
+      LEFT JOIN PartnerAddress PA 
+      ON PA.store_id = S.id AND PA.status = 'active'
     `;
-    }
 
-    if (minRating != null && !isNaN(Number(minRating))) {
-      conditions.push("IFNULL(R.rating_avg, 0) >= :minRating");
-      replacements.minRating = Number(minRating);
-    }
-    if (minPrice != null && !isNaN(Number(minPrice))) {
-      conditions.push("SS.servicePrice >= :minPrice");
-      replacements.minPrice = Number(minPrice);
-    }
-    if (maxPrice != null && !isNaN(Number(maxPrice))) {
-      conditions.push("SS.servicePrice <= :maxPrice");
-      replacements.maxPrice = Number(maxPrice);
-    }
-    if (hasOffers) {
-      conditions.push("SS.hasOffer = 1");
-    }
-    // Radius filter needs a reference point; ignored without lat/lng.
-    if (maxDistance != null && !isNaN(Number(maxDistance)) && lat && lng) {
-      conditions.push("ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude)) / 1000 <= :maxDistance");
-      replacements.maxDistance = Number(maxDistance);
-    }
-    const hasListFilters = conditions.some((c) => /R\.rating_avg|SS\./.test(c));
+      let distanceSelect = 'NULL AS distance';
 
-    const whereClause = `WHERE ${conditions.join(" AND ")}`;
-    const distanceOrder = lat && lng ? 'distance IS NULL, distance ASC' : 'S.id DESC';
-    const orderSql = {
-      rating: `rating DESC, ${distanceOrder}`,
-      price_asc: `SS.servicePrice ASC, ${distanceOrder}`,
-      price_desc: `SS.servicePrice DESC, ${distanceOrder}`,
-      distance: distanceOrder,
-    }[sort] || distanceOrder;
+      // ✅ GEO LOGIC (NO FILTER — ONLY SORTING)
+      if (lat && lng) {
+        replacements.latitude = lat;
+        replacements.longitude = lng;
 
-    const ratingJoin = `
-  LEFT JOIN (
-    SELECT store_id, AVG(rating) AS rating_avg, COUNT(id) AS review_count 
-    FROM Reviews WHERE status = 'active' GROUP BY store_id
-  ) R ON R.store_id = S.id
-  `;
-    const servicesJoin = `
-  LEFT JOIN (
-    SELECT ss.store_id, 
-           COALESCE(
-             MIN(CASE WHEN ss.important = 1 THEN ss.discounted_amount END),
-             MIN(ss.discounted_amount)
-           ) AS servicePrice, 
-           COALESCE(
-             SUBSTRING_INDEX(
-               GROUP_CONCAT(
-                 CASE WHEN ss.important = 1 THEN ss.service_name END
-                 ORDER BY ss.discounted_amount ASC SEPARATOR '||'
-               ), '||', 1
-             ),
-             SUBSTRING_INDEX(
-               GROUP_CONCAT(
-                 ss.service_name
-                 ORDER BY ss.discounted_amount ASC SEPARATOR '||'
-               ), '||', 1
-             )
-           ) AS serviceName,
-           GROUP_CONCAT(DISTINCT sc.name) AS categories,
-           CONCAT(
-             '[',
-             GROUP_CONCAT(
-               JSON_OBJECT(
-                 'name', ss.service_name,
-                 'price', ss.amount,
-                 'discountedPrice', ss.discounted_amount,
-                 'important', ss.important
+        distanceSelect = `
+        ST_Distance_Sphere(
+          PA.location,
+          POINT(:longitude, :latitude)
+        ) / 1000 AS distance
+      `;
+      }
+
+      if (minRating != null && !isNaN(Number(minRating))) {
+        conditions.push("IFNULL(R.rating_avg, 0) >= :minRating");
+        replacements.minRating = Number(minRating);
+      }
+      if (minPrice != null && !isNaN(Number(minPrice))) {
+        conditions.push("SS.servicePrice >= :minPrice");
+        replacements.minPrice = Number(minPrice);
+      }
+      if (maxPrice != null && !isNaN(Number(maxPrice))) {
+        conditions.push("SS.servicePrice <= :maxPrice");
+        replacements.maxPrice = Number(maxPrice);
+      }
+      if (hasOffers) {
+        conditions.push("SS.hasOffer = 1");
+      }
+      // Radius filter needs a reference point; ignored without lat/lng.
+      if (maxDistance != null && !isNaN(Number(maxDistance)) && lat && lng) {
+        conditions.push("ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude)) / 1000 <= :maxDistance");
+        replacements.maxDistance = Number(maxDistance);
+      }
+      const hasListFilters = conditions.some((c) => /R\.rating_avg|SS\./.test(c));
+
+      const whereClause = `WHERE ${conditions.join(" AND ")}`;
+      const distanceOrder = lat && lng ? 'distance IS NULL, distance ASC' : 'S.id DESC';
+      const orderSql = {
+        rating: `rating DESC, ${distanceOrder}`,
+        price_asc: `SS.servicePrice ASC, ${distanceOrder}`,
+        price_desc: `SS.servicePrice DESC, ${distanceOrder}`,
+        distance: distanceOrder,
+      }[sort] || distanceOrder;
+
+      const ratingJoin = `
+    LEFT JOIN (
+      SELECT store_id, AVG(rating) AS rating_avg, COUNT(id) AS review_count 
+      FROM Reviews WHERE status = 'active' GROUP BY store_id
+    ) R ON R.store_id = S.id
+    `;
+      const servicesJoin = `
+    LEFT JOIN (
+      SELECT ss.store_id, 
+             COALESCE(
+               MIN(CASE WHEN ss.important = 1 THEN ss.discounted_amount END),
+               MIN(ss.discounted_amount)
+             ) AS servicePrice, 
+             COALESCE(
+               SUBSTRING_INDEX(
+                 GROUP_CONCAT(
+                   CASE WHEN ss.important = 1 THEN ss.service_name END
+                   ORDER BY ss.discounted_amount ASC SEPARATOR '||'
+                 ), '||', 1
+               ),
+               SUBSTRING_INDEX(
+                 GROUP_CONCAT(
+                   ss.service_name
+                   ORDER BY ss.discounted_amount ASC SEPARATOR '||'
+                 ), '||', 1
                )
-               ORDER BY ss.important DESC, ss.priority DESC, ss.discounted_amount ASC
-             ),
-             ']'
-           ) AS servicesList,
-           MAX(ss.amount > ss.discounted_amount) AS hasOffer
-    FROM StoreServices ss
-    LEFT JOIN Servicecategory sc ON sc.id = ss.service_category
-    WHERE ss.status = 'active'
-    GROUP BY ss.store_id
-  ) SS ON SS.store_id = S.id
-  `;
+             ) AS serviceName,
+             GROUP_CONCAT(DISTINCT sc.name) AS categories,
+             CONCAT(
+               '[',
+               GROUP_CONCAT(
+                 JSON_OBJECT(
+                   'name', ss.service_name,
+                   'price', ss.amount,
+                   'discountedPrice', ss.discounted_amount,
+                   'important', ss.important
+                 )
+                 ORDER BY ss.important DESC, ss.priority DESC, ss.discounted_amount ASC
+               ),
+               ']'
+             ) AS servicesList,
+             MAX(ss.amount > ss.discounted_amount) AS hasOffer
+      FROM StoreServices ss
+      LEFT JOIN Servicecategory sc ON sc.id = ss.service_category
+      WHERE ss.status = 'active'
+      GROUP BY ss.store_id
+    ) SS ON SS.store_id = S.id
+    `;
 
-    const sql = `
-  SELECT 
-    S.id,
-    S.name,
-    S.images,
-    S.logo,
-    S.salon_image,
-    S.is_premium,
-    S.store_type,
+      const sql = `
+    SELECT 
+      S.id,
+      S.name,
+      S.images,
+      S.logo,
+      S.salon_image,
+      S.is_premium,
+      S.store_type,
 
-    IFNULL(R.rating_avg, 0) AS rating,
-    IFNULL(R.review_count, 0) AS reviewCount,
+      IFNULL(R.rating_avg, 0) AS rating,
+      IFNULL(R.review_count, 0) AS reviewCount,
 
-    SS.servicePrice,
-    SS.serviceName,
-    SS.categories,
-    SS.servicesList,
+      SS.servicePrice,
+      SS.serviceName,
+      SS.categories,
+      SS.servicesList,
 
-    L.languageCodes,
+      L.languageCodes,
 
-    IF(F.store_id IS NULL, 0, 1) AS isFavorite,
+      0 AS isFavorite,
 
-    PA.latitude,
-    PA.longitude,
-    PA.addressLine1,
-    PA.city,
-    PA.area,
+      PA.latitude,
+      PA.longitude,
+      PA.addressLine1,
+      PA.city,
+      PA.area,
 
-    ${distanceSelect}
+      ${distanceSelect}
 
-  FROM Store S
+    FROM Store S
 
-  ${addressJoin}
+    ${addressJoin}
 
-  ${ratingJoin}
+    ${ratingJoin}
 
-  ${servicesJoin}
+    ${servicesJoin}
 
-  LEFT JOIN (
-    SELECT sl.store_id, GROUP_CONCAT(DISTINCT l.code) AS languageCodes
-    FROM StoreLanguages sl
-    JOIN Languages l ON l.id = sl.language_id AND l.status = 'active'
-    GROUP BY sl.store_id
-  ) L ON L.store_id = S.id
+    LEFT JOIN (
+      SELECT sl.store_id, GROUP_CONCAT(DISTINCT l.code) AS languageCodes
+      FROM StoreLanguages sl
+      JOIN Languages l ON l.id = sl.language_id AND l.status = 'active'
+      GROUP BY sl.store_id
+    ) L ON L.store_id = S.id
 
-  LEFT JOIN Favourites F 
-    ON F.store_id = S.id 
-    AND F.user_id = :userId 
-    AND F.status = 'active'
+    ${whereClause}
 
-  ${whereClause}
+    ORDER BY ${orderSql}
 
-  ORDER BY ${orderSql}
+    LIMIT :limit OFFSET :offset
+    `;
 
-  LIMIT :limit OFFSET :offset
-  `;
+      const countQuery = `
+    SELECT COUNT(DISTINCT S.id) AS total
+    FROM Store S
 
-    const countQuery = `
-  SELECT COUNT(DISTINCT S.id) AS total
-  FROM Store S
+    ${addressJoin}
 
-  ${addressJoin}
+    ${hasListFilters ? ratingJoin + servicesJoin : ''}
 
-  ${hasListFilters ? ratingJoin + servicesJoin : ''}
+    ${whereClause}
+    `;
 
-  ${whereClause}
-  `;
+      const [stores, totalResult] = await Promise.all([
+        runRead(sql, {
+          replacements,
+          type: Sequelize.QueryTypes.SELECT
+        }),
+        runRead(countQuery, {
+          replacements,
+          type: Sequelize.QueryTypes.SELECT
+        })
+      ]);
 
-    const [stores, totalResult] = await Promise.all([
-      connection.query(sql, {
-        replacements,
-        type: Sequelize.QueryTypes.SELECT
-      }),
-      connection.query(countQuery, {
-        replacements,
-        type: Sequelize.QueryTypes.SELECT
-      })
-    ]);
+      return { rawData: stores, totalRecords: totalResult[0].total };
+    }, { bypass: Boolean(search) });
 
-    const result = { rawData: stores, totalRecords: totalResult[0].total };
-    await redisClient.setEx(cacheKey, 120, JSON.stringify(result));
-    return result;
+    return { ...shared, rawData: await overlayFavourites(shared.rawData, userId) };
   },
   // getTopSalons: async ({ limit, page, gender, userId, lat, lng }) => {
   //   const offset = (page - 1) * limit;

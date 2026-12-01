@@ -2658,7 +2658,8 @@ userappmiddleware.user = {
         }
         const allowedSorts = ["distance", "rating", "price_asc", "price_desc"];
         const parsedPage = page ? Math.max(1, Number(page)) : 1;
-        const parsedLimit = limit ? Math.max(1, Number(limit)) : 10;
+        // Capped like get-all-stores so a client can never ask for an unbounded page.
+        const parsedLimit = limit ? Math.min(50, Math.max(1, Number(limit) || 10)) : 10;
         const radius = 10;
 
         // Gender filter logic:
