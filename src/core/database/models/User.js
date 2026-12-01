@@ -1,4 +1,5 @@
 import sequelize from "sequelize";
+import { invalidateUserCacheAfter, invalidateAllUserCache } from "../../utils/userCache.js";
 const { Model, DataTypes } = sequelize;
 import { connection } from "../connection.js";
 class User extends Model { }
@@ -1052,5 +1053,35 @@ GuestDetails.init({
   timestamps: true,
   freezeTableName: true,
 });
+
+// ---- authenticated-user cache invalidation (see utils/userCache.js) ----
+// Every write path that changes a User row clears the cached copy once it is
+// committed. Model.update / instance saves fire hooks; Model.increment does not,
+// so it is wrapped here to keep the wallet / paid_booking_count writes covered.
+const scalarId = (id) => (typeof id === "number" || typeof id === "string" ? id : null);
+
+const invalidateByWhere = (options) => {
+  const id = scalarId(options?.where?.id);
+  if (id !== null) return invalidateUserCacheAfter(options?.transaction, id);
+  // Update/destroy that does not name one user: drop every cached copy.
+  const tx = options?.transaction;
+  if (tx && typeof tx.afterCommit === "function") {
+    tx.afterCommit(() => invalidateAllUserCache());
+    return undefined;
+  }
+  return invalidateAllUserCache();
+};
+
+User.addHook("afterUpdate", (user, options) => invalidateUserCacheAfter(options?.transaction, user.id));
+User.addHook("afterDestroy", (user, options) => invalidateUserCacheAfter(options?.transaction, user.id));
+User.addHook("afterBulkUpdate", invalidateByWhere);
+User.addHook("afterBulkDestroy", invalidateByWhere);
+
+const originalIncrement = User.increment.bind(User);
+User.increment = async function incrementAndInvalidate(fields, options) {
+  const result = await originalIncrement(fields, options);
+  await invalidateByWhere(options);
+  return result;
+};
 
 export { User, OtpLogs, UserSession, UserAppSessions, UserEvents, UserLocations, UserAttribution, UserFeedback, Payments, WalletLogs, appointments, appointment_items, user_cart, Reviews, Favourites, user_transaction_logs, refund_requests, NotificationLogs, UsedCoupons, DiscountsUsed, AccountLogs, GuestDetails };

@@ -1,7 +1,7 @@
 import { Sequelize } from "sequelize";
 import { connection } from "../database/connection.js";
 import * as Models from "../database/models/index.js";
-import { invalidateUserCache } from "../utils/userCache.js";
+import { invalidateUserCacheAfter } from "../utils/userCache.js";
 
 /**
  * Atomic wallet operations.
@@ -59,7 +59,7 @@ export async function creditUserWallet({ userId, amount, description, transactio
     );
     if (affectedRows(result) !== 1) throw new Error(`creditUserWallet: user ${userId} not found`);
     await writeUserLedger({ userId, amount: value, type: "credit", description }, transaction);
-    await invalidateUserCache(userId);
+    await invalidateUserCacheAfter(transaction, userId);
     return value;
 }
 
@@ -73,7 +73,7 @@ export async function debitUserWallet({ userId, amount, description, transaction
     );
     if (affectedRows(result) !== 1) throw new InsufficientFundsError();
     await writeUserLedger({ userId, amount: value, type: "debit", description }, transaction);
-    await invalidateUserCache(userId);
+    await invalidateUserCacheAfter(transaction, userId);
     return value;
 }
 
@@ -97,8 +97,8 @@ export async function debitUpToUserWallet({ userId, maxAmount = Infinity, descri
             await run("UPDATE `User` SET `wallet` = `wallet` - :amt WHERE `id` = :id", { amt: taken, id: userId }, t);
             await writeUserLedger({ userId, amount: taken, type: "debit", description }, t);
         }
+        await invalidateUserCacheAfter(t, userId);
         if (own) await t.commit();
-        await invalidateUserCache(userId);
         return taken;
     } catch (error) {
         if (own) await t.rollback();

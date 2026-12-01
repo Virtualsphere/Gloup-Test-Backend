@@ -148,6 +148,30 @@ export function trackScreen(screenOf) {
   };
 }
 
+// The app pings every ~27 s per foreground user. Presence is already kept in Redis
+// (presenceService), so the MySQL session row only needs `last_seen_at` refreshed
+// every so often: the session gap is 5 minutes, so a 90 s write interval changes
+// session boundaries by at most 90 s while cutting these writes by ~3x.
+const heartbeatWriteIntervalSeconds = () => {
+  const n = Number.parseInt(process.env.HEARTBEAT_DB_WRITE_INTERVAL_SECONDS ?? "90", 10);
+  return Number.isFinite(n) && n >= 0 ? n : 90;
+};
+
+/**
+ * True when this ping should be written to MySQL. Atomic across instances
+ * (SET NX EX). Fails open: with Redis down every ping is written, as before.
+ */
+async function claimHeartbeatWrite(userId) {
+  const interval = heartbeatWriteIntervalSeconds();
+  if (interval === 0 || !redisClient?.isOpen) return true;
+  try {
+    const res = await redisClient.set(`hb:db:${userId}`, "1", { NX: true, EX: interval });
+    return res === "OK";
+  } catch {
+    return true;
+  }
+}
+
 export async function recordAppHeartbeat({ userId, online, platform, appVersion = null }) {
   if (!userId) return;
   try {
@@ -158,9 +182,13 @@ export async function recordAppHeartbeat({ userId, online, platform, appVersion 
       last_seen_at: { [Op.gte]: new Date(now.getTime() - SESSION_GAP_MS) },
     };
     if (!online) {
+      // Closing a session is always written, and re-arms the gate so the next
+      // foreground ping starts a fresh session row immediately.
       await Models.UserAppSessions.update({ last_seen_at: now, ended_at: now }, { where: open });
+      if (redisClient?.isOpen) await redisClient.del(`hb:db:${userId}`).catch(() => {});
       return;
     }
+    if (!(await claimHeartbeatWrite(userId))) return;
     // A UA guess ("app") never overwrites a platform the app declared.
     const patch = { last_seen_at: now };
     if (platform && platform !== "app") patch.platform = platform;

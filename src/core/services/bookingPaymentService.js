@@ -4,7 +4,7 @@ import * as Models from "../database/models/index.js";
 import { syncUserLoyaltyStatus } from "./loyalty.js";
 import { SLOT_OCCUPANCY_SQL } from "./slotOccupancy.js";
 import { creditStoreWallet } from "./walletService.js";
-import { invalidateUserCache } from "../utils/userCache.js";
+import { invalidateUserCacheAfter } from "../utils/userCache.js";
 
 const PAID = ["success", "sucssess"];
 const q = (sql, replacements, transaction, type = Sequelize.QueryTypes.SELECT) =>
@@ -110,13 +110,12 @@ export async function finalizeBookingPayment(
             console.warn(`[PaymentFinalize] late payment for appointment ${appointment.id}: slot taken, left as cancelled+paid for refund`);
             outcome = "late_unavailable";
         }
+        await invalidateUserCacheAfter(t, appointment.user_id);
         await t.commit();
     } catch (error) {
         await t.rollback().catch(() => {});
         throw error;
     }
-
-    await invalidateUserCache(appointment.user_id);
 
     const finalAppointment = { ...appointment, payment_status: "success", status: outcome === "paid" ? "booked" : "cancelled" };
     if (outcome === "paid") {
