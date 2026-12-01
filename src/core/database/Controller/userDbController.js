@@ -1873,12 +1873,19 @@ FROM Store S JOIN PartnerAddress a ON S.address_id = a.id WHERE S.status = 'acti
   a.updated_at,
   a.amount AS total_amount,
   a.discounted_amount as discounted_amount,
+  a.gst,
+  a.platform_fee,
+  a.is_wallet,
+  a.payment_id,
+  a.refund_amount,
+  a.refund_method,
   a.status AS appointment_status,
   s.from AS slot_from,
   s.to AS slot_to,
   s.id AS slot_id,
   st.id as store_id,
   st.name,
+  st.phone AS store_phone,
   st.images,
   ad.addressLine1,
   ad.addressLine2,
@@ -1887,7 +1894,11 @@ FROM Store S JOIN PartnerAddress a ON S.address_id = a.id WHERE S.status = 'acti
   ad.zipcode,
   ad.latitude,
   ad.longitude,
-  COALESCE(ROUND(AVG(r.rating), 2), 0) AS averagerating
+  COALESCE(ROUND(AVG(r.rating), 2), 0) AS averagerating,
+  COALESCE((SELECT r2.rating FROM Reviews r2 WHERE r2.store_id = st.id AND r2.user_id = :user_id AND r2.status = 'active' ORDER BY r2.id DESC LIMIT 1), 0) AS user_rating,
+  (SELECT rr.status FROM refund_requests rr WHERE rr.appointment_id = a.id ORDER BY rr.id DESC LIMIT 1) AS refund_status,
+  (SELECT rr.reason FROM refund_requests rr WHERE rr.appointment_id = a.id ORDER BY rr.id DESC LIMIT 1) AS cancel_reason,
+  (SELECT rr.is_wallet FROM refund_requests rr WHERE rr.appointment_id = a.id ORDER BY rr.id DESC LIMIT 1) AS refund_to_wallet
   FROM appointments a
 JOIN Slots s ON a.slot_id = s.id
 JOIN Store st ON a.store_id = st.id
@@ -1896,8 +1907,9 @@ LEFT JOIN Reviews r ON st.id = r.store_id AND r.status = 'active'
 WHERE a.user_id = :user_id
   AND ad.status = 'active'
   AND a.payment_status in ('sucssess','success')
-GROUP BY a.id, a.booking_date, a.created_at, a.updated_at, a.amount, a.discounted_amount, a.status,
-         s.from, s.to, s.id, st.id, st.name, st.images, 
+GROUP BY a.id, a.booking_date, a.created_at, a.updated_at, a.amount, a.discounted_amount,
+         a.gst, a.platform_fee, a.is_wallet, a.payment_id, a.refund_amount, a.refund_method,
+         a.status, s.from, s.to, s.id, st.id, st.name, st.phone, st.images,
          ad.addressLine1, ad.addressLine2, ad.district, ad.city, ad.zipcode, ad.latitude, ad.longitude
 ORDER BY a.booking_date DESC;`;
 
@@ -2148,14 +2160,19 @@ WHERE S.status = 'active'
   },
   initiaterefund: async (get_order, data, id) => {
     try {
+      const toWallet =
+        data.refund_to === "wallet"
+          ? true
+          : data.refund_to === "original"
+            ? false
+            : Boolean(get_order.is_wallet);
       return await userDbController.Models.refund_requests.create({
         user_id: id,
         appointment_id: data.id,
         status: "pending",
         created_at: new Date(),
         reason: data.reason,
-        is_wallet: get_order.is_wallet,
-
+        is_wallet: toWallet,
       })
     } catch (error) {
       throw Error.SomethingWentWrong();

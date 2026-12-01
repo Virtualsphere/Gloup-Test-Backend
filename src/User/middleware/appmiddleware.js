@@ -560,14 +560,26 @@ userappmiddleware.user = {
             //     throw Error.SomethingWentWrong("You cannot update booking within 8 hours of the appointment")
             // }
 
-            const response = await userDbController.app.updatebookingdate(body, user.id);
+            if (getbooking.status === "cancelled" || getbooking.status === "completed") {
+                throw Error.SomethingWentWrong("Cannot reschedule a cancelled or completed booking");
+            }
 
+            const response = await userDbController.app.updatebookingdate(body, user.id);
 
             if (!response) {
                 throw Error.SomethingWentWrong("could not update booking")
             }
 
-            return "Booking Updated Successfully"
+            return {
+                message: "Booking Updated Successfully",
+                id: getbooking.id,
+                booking_date: body.booking_date,
+                slot_id: body.slot_id,
+                booking_code: `GLU-${getbooking.id}`,
+                service_pin: String(
+                    ((Number(getbooking.id) * 7919 + Number(getbooking.store_id || 1) * 104729) % 9000) + 1000
+                ),
+            };
         } catch (error) {
             ////console.log("🚀 ~ updatebooking: ~ error:", error)
             throw Error.SomethingWentWrong("could not update booking")
@@ -1897,6 +1909,10 @@ userappmiddleware.user = {
             const cancelled = []
 
             for (const item of appoinments) {
+                item.booking_code = `GLU-${item.id}`;
+                item.service_pin = String(
+                    ((Number(item.id) * 7919 + Number(item.store_id || 1) * 104729) % 9000) + 1000
+                );
                 const bookingDate = new Date(item.booking_date);
                 const today = new Date();
 
