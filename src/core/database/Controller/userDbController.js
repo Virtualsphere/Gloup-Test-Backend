@@ -1371,15 +1371,26 @@ FROM Store S JOIN PartnerAddress a ON S.address_id = a.id WHERE S.status = 'acti
     }
   },
   addreview: async (data, id) => {
-    //////console.log("🚀 ~ addreview: ~ data:", data)
     try {
+      const numericRating = Math.min(5, Math.max(1, Math.round(Number(data.rating) || 1)));
+      const rawDesc = typeof data.description === "string" ? data.description.trim() : "";
+      const rawTags = Array.isArray(data.tags)
+        ? data.tags.map((t) => String(t).trim()).filter(Boolean)
+        : [];
+      const tagSummary = rawTags.length > 0 ? rawTags.join(" · ") : "";
+      const combinedDesc = rawDesc
+        ? (tagSummary && !rawDesc.includes(tagSummary)
+            ? `${tagSummary} — ${rawDesc}`
+            : rawDesc)
+        : tagSummary;
+
       return await userDbController.Models.Reviews.create({
         user_id: id,
-        rating: data.rating,
+        rating: numericRating,
         store_id: data.store_id,
         cretaed_at: new Date(),
         updated_at: new Date(),
-        review_description: data.description,
+        review_description: combinedDesc.slice(0, 255),
         status: "active"
       })
     } catch (error) {
@@ -2425,9 +2436,11 @@ WHERE S.status = 'active'
       // so the home prompt does not repeat after dismiss.
       const sql = `
         SELECT a.store_id, a.id as appointment_id, a.booking_date,
+               sl.from as slot_from, sl.to as slot_to,
                s.name as store_name, s.images as store_images
         FROM appointments a
         JOIN Store s ON a.store_id = s.id
+        LEFT JOIN Slots sl ON a.slot_id = sl.id
         LEFT JOIN Reviews r ON r.store_id = a.store_id AND r.user_id = a.user_id AND r.status = 'active'
         WHERE a.user_id = :userId
           AND a.status = 'completed'
@@ -2439,6 +2452,40 @@ WHERE S.status = 'active'
         replacements: { userId },
         type: Sequelize.QueryTypes.SELECT,
       });
+
+      const itemsByAppointment = new Map();
+      if (results.length > 0) {
+        const appointmentIds = results.map((row) => row.appointment_id);
+        const itemsSql = `
+          SELECT ai.appointment_id,
+                 ai.service_id,
+                 ai.service_amount AS amount,
+                 COALESCE(ss.service_name, c.combo, 'Salon Service') AS service_name,
+                 COALESCE(ss.duration, c.duration, '00:30:00') AS service_duration,
+                 COALESCE(ss.service_for, 'unisex') AS service_for
+          FROM appointment_items ai
+          LEFT JOIN StoreServices ss ON ai.service_id = ss.id
+          LEFT JOIN Combo c ON ai.combo_id = c.id
+          WHERE ai.appointment_id IN (:appointmentIds)
+          ORDER BY ai.id ASC
+        `;
+        const itemRows = await connection.query(itemsSql, {
+          replacements: { appointmentIds },
+          type: Sequelize.QueryTypes.SELECT,
+        });
+        for (const item of itemRows) {
+          const list = itemsByAppointment.get(item.appointment_id) || [];
+          list.push({
+            service_id: item.service_id != null ? Number(item.service_id) : 0,
+            service_name: item.service_name,
+            amount: Number(item.amount ?? 0),
+            service_duration: item.service_duration,
+            service_for: item.service_for,
+          });
+          itemsByAppointment.set(item.appointment_id, list);
+        }
+      }
+
       return results.map((row) => {
         let storeImages = null;
         if (row.store_images) {
@@ -2452,12 +2499,17 @@ WHERE S.status = 'active'
             }
           }
         }
+        const items = itemsByAppointment.get(row.appointment_id) || [];
         return {
-          store_id: row.store_id,
-          appointment_id: row.appointment_id,
+          store_id: Number(row.store_id),
+          appointment_id: Number(row.appointment_id),
           booking_date: row.booking_date,
+          slot_from: row.slot_from || null,
+          slot_to: row.slot_to || null,
           store_name: row.store_name,
           store_images: storeImages,
+          service_count: items.length,
+          items,
         };
       });
     } catch (error) {
