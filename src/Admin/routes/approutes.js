@@ -159,6 +159,7 @@ import {
   blockAndUnblockSlot,
   getBlockedSlots,
   getlanguage,
+  getamenitylist,
   getserviceprovidedfor,
   getallpartnersubscription,
   getpartnersubscriptionbyid,
@@ -240,6 +241,7 @@ approutes.post('/generateDefaultSlots', verifyadmin, createdefaulttimeslot);
 approutes.post('/blockandunblockslot', verifyadmin, blockAndUnblockSlot);
 approutes.post('/getblockedslots', verifyadmin, getBlockedSlots);
 approutes.post('/getlanguagelist', verifyadmin, getlanguage);
+approutes.post('/getamenitylist', verifyadmin, getamenitylist);
 approutes.post('/getserviceprovidedforoptions', verifyadmin, getserviceprovidedfor);
 
 // Store holidays (one-off + weekly) — any salon via store_id

@@ -1630,7 +1630,22 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
             S.logo,
             S.services_provided_for,
             S.languages,
-            S.is_premium
+            S.is_premium,
+            S.owner_name,
+            S.salon_classification,
+            S.gloup_offer_status,
+            S.ownership_type,
+            S.uses_computer,
+            S.uses_billing_software,
+            S.billing_software_name,
+            DATE_FORMAT(S.opening_date, '%Y-%m-%d') AS opening_date,
+            S.chair_count,
+            S.employee_count,
+            TIME_FORMAT(S.opening_time, '%H:%i') AS opening_time,
+            TIME_FORMAT(S.closing_time, '%H:%i') AS closing_time,
+            S.working_days,
+            S.amenities_other,
+            S.notes
             FROM Store S
             LEFT JOIN PartnerAddress A ON S.id = A.store_id
             WHERE S.id = :store_id `;

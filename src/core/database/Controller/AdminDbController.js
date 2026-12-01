@@ -6035,6 +6035,11 @@ editpartner: async (data, images, docs) => {
     if (data.store_type != null && String(data.store_type).trim() !== "") {
       storeUpdate.store_type = String(data.store_type).trim();
     }
+    // Edit Salon V2 profile fields, already parsed by the middleware; only the
+    // keys the request sent, so the classic Edit Salon modal leaves them alone.
+    if (data.storeProfile && typeof data.storeProfile === "object") {
+      Object.assign(storeUpdate, data.storeProfile);
+    }
 
     const st = await adminDbController.Models.Store.update(
       storeUpdate,
@@ -6136,6 +6141,36 @@ editpartner: async (data, images, docs) => {
     }
 
     console.log("languages done:", ln);
+
+    // ---------- AMENITIES (StoreAminities) ----------
+    // Only when the request sent an amenities list (Edit Salon V2). Replaces
+    // this salon's links with the chosen master-list ids; the partner and user
+    // apps read the same links.
+    if (Array.isArray(data.amenityIds)) {
+      const validIds = data.amenityIds.length
+        ? (
+            await adminDbController.Models.Aminities.findAll({
+              where: { id: data.amenityIds },
+              attributes: ["id"],
+              raw: true,
+              transaction,
+            })
+          ).map((a) => a.id)
+        : [];
+
+      await adminDbController.Models.StoreAminities.destroy({
+        where: { store_id: storeId },
+        transaction,
+      });
+
+      if (validIds.length > 0) {
+        await adminDbController.Models.StoreAminities.bulkCreate(
+          validIds.map((aminities_id) => ({ store_id: storeId, aminities_id })),
+          { transaction }
+        );
+      }
+      console.log("amenities done:", validIds);
+    }
 
     // ---------- COMMIT ----------
     await transaction.commit();
@@ -6240,6 +6275,33 @@ getlanguages: async (body) => {
       return result.map(r => r.name);
     } catch (error) {
       throw Error.SomethingWentWrong("Failed to fetch languages");
+    }
+},
+
+// The master amenity list (Aminities), for the admin's Edit Salon V2 checkboxes.
+getamenitylist: async () => {
+    try {
+      return await adminDbController.Models.Aminities.findAll({
+        attributes: ["id", "name", "icon"],
+        order: [["id", "ASC"]],
+        raw: true,
+      });
+    } catch (error) {
+      throw Error.SomethingWentWrong("Failed to fetch amenities");
+    }
+},
+
+// Ids of the master amenities a salon is linked to (StoreAminities).
+getstoreamenityids: async (storeId) => {
+    try {
+      const rows = await adminDbController.Models.StoreAminities.findAll({
+        where: { store_id: storeId },
+        attributes: ["aminities_id"],
+        raw: true,
+      });
+      return [...new Set(rows.map((r) => Number(r.aminities_id)).filter(Boolean))];
+    } catch (error) {
+      throw Error.SomethingWentWrong("Failed to fetch salon amenities");
     }
 },
 

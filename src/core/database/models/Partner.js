@@ -163,6 +163,24 @@ Store.init({
     allowNull: false,
     defaultValue: 0,
   },
+  // Admin Edit Salon V2 profile (migration 20261201120000-store-profile-fields).
+  // opening_time / closing_time / working_days are display-only: never used
+  // for slots, booking or the apps.
+  owner_name: { type: DataTypes.STRING(120), allowNull: true },
+  salon_classification: { type: DataTypes.STRING(1), allowNull: true },
+  gloup_offer_status: { type: DataTypes.STRING(30), allowNull: true },
+  ownership_type: { type: DataTypes.STRING(30), allowNull: true },
+  uses_computer: { type: DataTypes.BOOLEAN, allowNull: true },
+  uses_billing_software: { type: DataTypes.BOOLEAN, allowNull: true },
+  billing_software_name: { type: DataTypes.STRING(100), allowNull: true },
+  opening_date: { type: DataTypes.DATEONLY, allowNull: true },
+  chair_count: { type: DataTypes.INTEGER, allowNull: true },
+  employee_count: { type: DataTypes.INTEGER, allowNull: true },
+  opening_time: { type: DataTypes.TIME, allowNull: true },
+  closing_time: { type: DataTypes.TIME, allowNull: true },
+  working_days: { type: DataTypes.JSON, allowNull: true },
+  amenities_other: { type: DataTypes.STRING(255), allowNull: true },
+  notes: { type: DataTypes.TEXT, allowNull: true },
 }, {
   sequelize: connection,
   timestamps: true,
