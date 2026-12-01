@@ -1596,6 +1596,18 @@ userappmiddleware.user = {
             const appointment = await userDbController.app.getbooking_2(razorpay_order_id, user.id);
             if (!appointment) throw Error.SomethingWentWrong("Appointment not found");
 
+            const bookingCode = `GLU-${appointment.id}`;
+            const servicePin = String(
+                ((Number(appointment.id) * 7919 + Number(appointment.store_id || 1) * 104729) % 9000) + 1000
+            );
+            const confirmationData = {
+                orderId: appointment.id,
+                bookingCode,
+                servicePin,
+                paymentId: razorpay_payment_id || appointment.payment_id || null,
+                paidAt: new Date().toISOString(),
+            };
+
             if (
                 appointment.payment_status === "success" ||
                 appointment.payment_status === "sucssess"
@@ -1603,6 +1615,7 @@ userappmiddleware.user = {
                 return {
                     success: true,
                     message: "Payment successfully verified and order confirmed",
+                    data: confirmationData,
                 };
             }
 
@@ -1642,7 +1655,8 @@ userappmiddleware.user = {
 
             return {
                 success: true,
-                message: "Payment successfully verified and order confirmed"
+                message: "Payment successfully verified and order confirmed",
+                data: confirmationData,
             };
         } catch (error) {
             console.error("paymentsuccessV2 ERROR:", error);
