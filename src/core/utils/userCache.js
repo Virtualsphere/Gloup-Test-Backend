@@ -35,7 +35,7 @@ const inflight = new Map();
  */
 export async function getCachedAuthUser(userId, loader) {
     const ttl = userCacheTtlSeconds();
-    if (ttl === 0 || userId == null || !redisClient?.isOpen) return loader();
+    if (ttl === 0 || userId === null || userId === undefined || !redisClient?.isOpen) return loader();
 
     const key = userCacheKey(userId);
     try {
@@ -49,7 +49,7 @@ export async function getCachedAuthUser(userId, loader) {
     const pending = (async () => {
         try {
             const user = await loader();
-            if (user != null && Object.keys(user).length) {
+            if (user !== null && user !== undefined && Object.keys(user).length) {
                 try {
                     await redisClient.setEx(key, ttl, JSON.stringify(user));
                 } catch (error) {
@@ -66,7 +66,7 @@ export async function getCachedAuthUser(userId, loader) {
 }
 
 export async function invalidateUserCache(...userIds) {
-    const keys = userIds.filter((id) => id != null).map(userCacheKey);
+    const keys = userIds.filter((id) => id !== null && id !== undefined).map(userCacheKey);
     if (keys.length) await cacheDel(...keys);
 }
 

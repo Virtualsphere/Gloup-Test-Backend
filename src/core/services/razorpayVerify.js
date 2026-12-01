@@ -64,7 +64,7 @@ export async function verifyPayment({ orderId, paymentId, signature, expectedAmo
         if (!["captured", "authorized"].includes(payment.status)) {
             return { ok: false, reason: `payment status is ${payment.status}` };
         }
-        if (expectedAmountPaise != null && Number(payment.amount) < Number(expectedAmountPaise)) {
+        if (expectedAmountPaise !== null && expectedAmountPaise !== undefined && Number(payment.amount) < Number(expectedAmountPaise)) {
             return { ok: false, reason: "paid amount is lower than the order amount" };
         }
         return { ok: true, via: "api", amountPaise: Number(payment.amount) };

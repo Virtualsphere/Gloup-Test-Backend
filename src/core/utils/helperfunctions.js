@@ -13,6 +13,7 @@ import { adminDbController } from "../../core/database/Controller/AdminDbControl
 import { runMonthlyPartnerReports } from "../../core/utils/monthlyReportWhatsapp.js";
 import { sendBookingCancelledWhatsApp } from "../../core/utils/whatsappNotification.js";
 import { withLeaderLock } from "./leaderLock.js";
+import { reconcilePayments } from "../services/paymentReconciliation.js";
 import { queueMode, enqueuePartnerInvoice } from "../queue/jobs.js";
 import { sendPartnerInvoice } from "../queue/handlers/partnerInvoice.js";
 import cron from 'node-cron';
@@ -97,6 +98,7 @@ export class CronHelper {
         this.scheduleSubscriptionUpdates();
         this.schedulePendingAppointmentExpiry();
         this.scheduleDailyPartnerInvoices();
+        this.schedulePaymentReconciliation();
         this.scheduleCancelledBookingNotify();
         this.scheduleMonthlyPartnerReports();
 
@@ -167,6 +169,25 @@ export class CronHelper {
                     console.log(`[Cron] Daily partner invoices: ${sent} sent, ${queued} queued, ${failed} failed/skipped (${date})`);
                 } catch (error) {
                     console.error("Error in daily partner invoice cron:", error);
+                }
+            });
+        }, {
+            timezone: 'Asia/Kolkata'
+        });
+    }
+
+    // Every 15 minutes: finalise payments Razorpay captured but we never recorded (lost webhook,
+    // app killed after paying). See services/paymentReconciliation.js.
+    static schedulePaymentReconciliation() {
+        cron.schedule('*/15 * * * *', async () => {
+            await CronHelper.cronOnce("payment-reconciliation", 10 * 60 * 1000, async () => {
+                try {
+                    const stats = await reconcilePayments();
+                    if (stats.finalized || stats.topups || stats.errors) {
+                        console.log("[Cron] Payment reconciliation:", JSON.stringify(stats));
+                    }
+                } catch (error) {
+                    console.error("Error in payment reconciliation cron:", error);
                 }
             });
         }, {

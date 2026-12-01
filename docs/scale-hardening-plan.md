@@ -119,3 +119,57 @@ These sit inside the items you listed, so they are in scope:
 - Deploy order: migrations, then API (queue still `inline`), then worker, then flip `QUEUE_MODE=queue`.
 - Every infrastructure switch is an env var, so rollback is a restart, not a deploy.
 - Correctness fixes are reverted by reverting the commit; none changes a table in a destructive way.
+
+---
+
+# Implementation status (branch `feat/scale-hardening`)
+
+All phases are implemented and tested. `pnpm test` runs 90 integration tests against a throwaway MySQL 8 + Redis
+(created from a clean database); `node --env-file=test/.env.test test/e2e/smoke.mjs` boots the real app and checks the
+money, booking, webhook and list flows over HTTP with a stubbed Razorpay. Nothing is pushed to `uat`.
+
+| Item | Status | Proof |
+|---|---|---|
+| P0-2 wallet | done | 30 concurrent debits of 10 on 100 -> exactly 10 succeed; 50 credits of 1.25 -> exactly 62.50 |
+| P0-3 slots/coupons | done | 20 parallel bookings of a 1-chair slot -> 1; the same test **fails** with the lock removed |
+| P0-4 cache leak | done | user B never sees user A's favourites; cached payload contains none |
+| P1-1 indexes | done | `EXPLAIN` asserts each hot query uses its new index |
+| P1-2 auth read + heartbeat | done | one DB read per user per 20 s; heartbeat DB write at most every 90 s |
+| P1-4 pool + replica | done (code); infra is the runbook above | `DB_READ_HOST` routes list reads, falls back to the primary |
+| P1-5 nearby | done | single-flight (25 concurrent -> 1 query pair), count uses the same bounding box, no truncated service lists |
+| P1-6 queues | done | real BullMQ worker: dedupe by job id, retry with back-off, inline fallback, graceful SIGTERM |
+| P1-7 payments | done | forged callback rejected; webhook retried on failure, duplicates acknowledged; reconciliation recovers lost payments |
+
+## Behaviour changes that need a product OK (none changes the app's API)
+
+1. **Payment signature is now enforced** on `/v2/paymentsuccess` and `/paymentsucssess`. A callback that cannot be proven
+   real is refused with HTTP 400 "Payment could not be verified" (the webhook still finalises a real payment).
+2. **Both payment paths now do the same work.** The app callback used to skip the salon wallet credit and the
+   `paid_booking_count` / `total_booking_count` increments; whichever of webhook/app arrived first decided. Now both credit
+   the salon wallet with the booking amount and bump the counters once. This is a bug fix, but it changes salon wallet and
+   first-booking numbers for bookings finalised by the app callback.
+3. **Coupons with `usage_limit` > 1 are now enforced.** One `UsedCoupons` row per redeemed booking (the old code stopped at 1).
+4. **Wallet top-up needs a real payment.** Amount is taken from Razorpay, not the request. Orders made before this deploy
+   still credit (set `WALLET_TOPUP_ALLOW_UNREGISTERED_ORDERS=false` once old orders have drained).
+5. **A payment that lands after the 5 minute hold** re-books if the slot is free; otherwise the booking stays
+   `cancelled` + paid so an admin can refund it.
+6. **Partners can no longer write their own `wallet_remaining`** through `updateStore`. (Their `status` field is still
+   writable there; worth a separate review.)
+7. **`expirePendingAppointments`** no longer deletes real coupon redemptions and cancels only by id.
+8. Webhook: missing `RZ_WEBHOOK_SECRET` now answers 503 instead of a silent 200.
+
+## Deploy order
+
+1. Merge to `uat`; the entrypoint runs the three new migrations (`wallet_topups`, indexes, `payment_webhook_events`).
+   Index creation is online but takes time on big tables: check `SHOW INDEX` first and run in a quiet window.
+2. App starts in the same mode as today (`QUEUE_MODE` unset = inline, `RUN_CRON` unset = on).
+3. Deploy the `worker` service, then set `QUEUE_MODE=queue` on the app. Set `RUN_CRON=false` on all but one instance
+   before scaling the API out.
+4. Optional: `DB_READ_HOST`, `DB_POOL_MAX`, `USER_CACHE_TTL_SECONDS`, `HEARTBEAT_DB_WRITE_INTERVAL_SECONDS`.
+
+## Not done (needs infrastructure or a follow-up)
+
+- Managed MySQL, replica, backups/PITR, ProxySQL (runbook above).
+- `store_summary` precomputed table for the salon lists.
+- Secrets rotation / purge (P0-1), Redis password, closing exposed ports, `trust proxy`, graceful shutdown of the API.
+- Partner `status` mass-assignment in `updateStore`; legacy v1 order flow still exists (now atomic) but is unused by the app.

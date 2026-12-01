@@ -1,4 +1,5 @@
 import dotenv from "dotenv";
+import { withIdempotency } from "../../core/utils/idempotency.js";
 import { ApplicationResponse } from "../../core/inc/response/ApplicationResponse.js";
 import { ApplicationResult } from "../../core/result.js";
 import { userappmiddleware } from "../middleware/appmiddleware.js";
@@ -1482,7 +1483,11 @@ export const deleteUserV2 = async (req, res) => {
 
 export const createOrderV2 = async (req, res) => {
   try {
-    const data = await userappmiddleware.user.createOrderV2(req);
+    // Optional header: a retry with the same key returns the original order, not a second one.
+    const data = await withIdempotency(
+      { scope: `createorder:${req.user?.id}`, key: req.get?.("idempotency-key") },
+      () => userappmiddleware.user.createOrderV2(req)
+    );
     return res.status(200).json({
       success: true,
       message: "Order created successfully",

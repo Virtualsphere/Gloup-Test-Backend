@@ -48,7 +48,7 @@ export async function finalizeBookingPayment(
             t
         );
         appointment = rows[0];
-        if (!appointment || (userId != null && String(appointment.user_id) !== String(userId))) {
+        if (!appointment || (userId !== null && userId !== undefined && String(appointment.user_id) !== String(userId))) {
             await t.rollback();
             return { result: "not_found" };
         }

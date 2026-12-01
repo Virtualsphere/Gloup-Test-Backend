@@ -1315,7 +1315,7 @@ userappmiddleware.user = {
                 await transaction.rollback();
             }
             if (error instanceof InsufficientFundsError) {
-                throw Error.BadRequest("Insufficient wallet balance");
+                throw badRequest("Insufficient wallet balance");
             }
 
             throw Error.SomethingWentWrong("could not add shippping address")
@@ -1691,7 +1691,7 @@ userappmiddleware.user = {
             });
             if (!verification.ok) {
                 console.warn(`[paymentsuccessV2] verification failed for order ${razorpay_order_id}: ${verification.reason}`);
-                throw Error.BadRequest("Payment could not be verified");
+                throw badRequest("Payment could not be verified");
             }
 
             const outcome = await finalizeBookingPayment({
@@ -1702,7 +1702,7 @@ userappmiddleware.user = {
             });
 
             if (outcome.result === "late_unavailable") {
-                throw Error.BadRequest(
+                throw badRequest(
                     "Your payment was received after the slot hold expired and the slot is no longer available. Our team will refund you."
                 );
             }
@@ -1923,7 +1923,7 @@ userappmiddleware.user = {
             });
             if (!verification.ok) {
                 console.warn(`[paymentsucssess] verification failed for order ${razorpay_order_id}: ${verification.reason}`);
-                throw Error.BadRequest("Payment could not be verified");
+                throw badRequest("Payment could not be verified");
             }
 
             // Same finalisation as the webhook and /v2/paymentsuccess.
@@ -2128,7 +2128,7 @@ userappmiddleware.user = {
         } catch (error) {
             if (error instanceof TopUpError) {
                 console.warn("[addwallet] rejected:", error.message);
-                throw Error.BadRequest(error.message);
+                throw badRequest(error.message);
             }
             console.error("[addwallet] error:", error);
             throw Error.SomethingWentWrong();

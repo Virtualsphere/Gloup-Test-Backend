@@ -63,7 +63,7 @@ export async function creditVerifiedTopUp(
     let payment;
     try {
         payment = await (client || getClient()).payments.fetch(razorpayPaymentId);
-    } catch (error) {
+    } catch {
         throw new TopUpError("Could not verify the payment with Razorpay");
     }
     if (!payment || payment.order_id !== razorpayOrderId) throw new TopUpError("Payment does not belong to this order");
@@ -98,7 +98,7 @@ export async function creditVerifiedTopUp(
             // if it is not a booking payment and the client amount agrees.
             const [booking] = await q("SELECT `id` FROM `appointments` WHERE `razorpay_id` = :o LIMIT 1", { o: razorpayOrderId }, t);
             if (booking) throw new TopUpError("This payment was made for a booking");
-            if (clientAmount != null && Math.abs(Number(clientAmount) - amount) > 0.001) {
+            if (clientAmount !== null && clientAmount !== undefined && Math.abs(Number(clientAmount) - amount) > 0.001) {
                 throw new TopUpError("Paid amount does not match the requested amount");
             }
             try {
@@ -125,4 +125,27 @@ export async function creditVerifiedTopUp(
         if (error?.original?.code === "ER_DUP_ENTRY") return { credited: false, amount };
         throw error;
     }
+}
+
+/**
+ * Safety net for a top-up whose app callback never arrived (user paid, then the app was killed).
+ * Called from the verified Razorpay webhook / reconciliation, so the payment facts come from
+ * Razorpay itself. Only orders registered by create_order_wallet qualify, and it shares the
+ * idempotency of creditVerifiedTopUp (a payment is credited once, whichever path gets there first).
+ *
+ * @returns {Promise<{result: "credited"|"already_credited"|"not_a_topup"}>}
+ */
+export async function creditTopUpFromCapturedPayment({ razorpayOrderId, razorpayPaymentId, amountPaise }) {
+    const [row] = await q(
+        "SELECT `user_id`, `amount`, `status` FROM `wallet_topups` WHERE `razorpay_order_id` = :o LIMIT 1",
+        { o: razorpayOrderId }
+    );
+    if (!row) return { result: "not_a_topup" };
+    if (row.status === "credited") return { result: "already_credited" };
+
+    const outcome = await creditVerifiedTopUp(
+        { userId: row.user_id, razorpayOrderId, razorpayPaymentId },
+        { client: { payments: { fetch: async () => ({ order_id: razorpayOrderId, status: "captured", amount: amountPaise }) } } }
+    );
+    return { result: outcome.credited ? "credited" : "already_credited" };
 }

@@ -17,7 +17,7 @@ export async function overlayFavourites(rows, userId, { idKey = "id", flagKey = 
 
     let favourites = new Set();
     if (userId) {
-        const ids = [...new Set(rows.map((r) => r[idKey]).filter((id) => id != null))];
+        const ids = [...new Set(rows.map((r) => r[idKey]).filter((id) => id !== null && id !== undefined))];
         if (ids.length) {
             const found = await connection.query(
                 "SELECT `store_id` FROM `Favourites` WHERE `user_id` = :userId AND `status` = 'active' AND `store_id` IN (:ids)",
