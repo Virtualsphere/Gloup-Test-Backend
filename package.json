@@ -21,7 +21,8 @@
         "migrate:status": "node scripts/migrate.mjs status",
         "migrate:down": "node scripts/migrate.mjs down",
         "test:holidays": "node --test scripts/test-store-holidays.mjs",
-        "sync:razorpay-plans": "node scripts/sync-razorpay-plans.mjs"
+        "sync:razorpay-plans": "node scripts/sync-razorpay-plans.mjs",
+        "test": "node --env-file=test/.env.test --test --test-concurrency=1 \"test/**/*.test.mjs\""
     },
     "packageManager": "pnpm@9.15.0",
     "dependencies": {
