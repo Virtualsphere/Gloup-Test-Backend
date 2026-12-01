@@ -295,6 +295,22 @@ export const getnotification = async (req, res) => {
     });
 };
 
+export const getNotificationsV2 = async (req, res) => {
+  try {
+    const data = await userappmiddleware.user.getnotification(req);
+    return res.status(200).json({
+      success: true,
+      message: "Notifications fetched successfully",
+      data,
+    });
+  } catch (error) {
+    return res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Failed to fetch notifications",
+    });
+  }
+};
+
 
 export const getbanner = async (req, res) => {
   userappmiddleware.user.getbanner(req)

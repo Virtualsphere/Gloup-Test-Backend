@@ -589,50 +589,67 @@ userappmiddleware.user = {
         try {
             const transactions = await userDbController.app.gettransactions(body, user.id);
 
-            if (!transactions || transactions.length == 0) {
-                throw Error.SomethingWentWrong("No Transactions Found")
+            if (!transactions || transactions.length === 0) {
+                return [];
             }
 
-            transactions.forEach((item) => {
-                item.date = new Date(item.date).toLocaleString("en-US", {
-                    timeZone: "Asia/Kolkata",
-                    year: "numeric",
-                    month: "2-digit",
-                    day: "2-digit",
-                    hour: "2-digit",
-                    minute: "2-digit",
-                    second: "2-digit",
-                    hour12: false,
-                });
+            return transactions.map((raw) => {
+                const item = raw.get ? raw.get({ plain: true }) : { ...raw };
+                const rawDate = item.date;
+                return {
+                    ...item,
+                    transaction_amount: Number(item.transaction_amount ?? 0),
+                    raw_date: rawDate,
+                    date: rawDate
+                        ? new Date(rawDate).toLocaleString("en-US", {
+                            timeZone: "Asia/Kolkata",
+                            year: "numeric",
+                            month: "2-digit",
+                            day: "2-digit",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                            second: "2-digit",
+                            hour12: false,
+                        })
+                        : null,
+                };
             });
-
-            return transactions
         } catch (error) {
             throw Error.SomethingWentWrong("could not get transactions")
         }
     },
     getnotification: async ({ body, user }) => {
-        console.log("🚀 ~ user:", user)
         try {
-            if (user !== null) {
-                const getnotification = await userDbController.app.getnotification(user.id);
-                //console.log("🚀 ~ getnotification: ~ getnotification:", getnotification)
-
-
-                if (getnotification === undefined || getnotification.lenght > 0, getnotification === null) {
-                    return []
-                }
-
-                getnotification.forEach((item) => {
-                    item.image = JSON.parse(item?.image)
-                })
-
-                return getnotification
-            } else {
-                return []
+            if (!user || !user.id) {
+                return [];
             }
+            const notifications = await userDbController.app.getnotification(user.id);
+            if (!Array.isArray(notifications) || notifications.length === 0) {
+                return [];
+            }
+
+            return notifications.map((raw) => {
+                const item = raw.get ? raw.get({ plain: true }) : { ...raw };
+                if (typeof item.image === "string") {
+                    try {
+                        item.image = JSON.parse(item.image);
+                    } catch {
+                        // Keep string path if already plain text
+                    }
+                }
+                const text = `${item.title || ""} ${item.description || ""}`.toLowerCase();
+                let category = "booking";
+                if (text.includes("off") || text.includes("offer") || text.includes("coupon") || text.includes("discount")) {
+                    category = "offer";
+                } else if (text.includes("wallet") || text.includes("refund") || text.includes("cashback")) {
+                    category = "wallet";
+                }
+                return {
+                    ...item,
+                    category,
+                };
+            });
         } catch (error) {
-            //console.log("🚀 ~ getnotification: ~ error:", error)
             throw Error.SomethingWentWrong("could not get notification")
         }
     },

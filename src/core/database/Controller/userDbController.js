@@ -4269,7 +4269,8 @@ END AS distance
         where: { id: userId, status: 'active' },
         attributes: [
           'id', 'firstname', 'lastname', 'email', 'phone',
-          'profilePic', 'gender', 'age', 'date_of_birth', 'city', 'country'
+          'profilePic', 'gender', 'age', 'date_of_birth', 'city', 'country',
+          'wallet', 'invited_code', 'status'
         ],
         raw: true
       });
