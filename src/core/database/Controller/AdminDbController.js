@@ -488,6 +488,14 @@ const MONTHLY_SALONS_SQL = `
   FROM appointments a
   WHERE a.booking_date >= :fromDate AND a.booking_date < :toEnd
     AND (${PAID_BOOKING_SQL} OR a.status NOT IN ('cancelled', 'refunded'))`;
+// Subscription fees collected (deducted from payouts) per salon, by the day
+// the payout was marked paid - the same rule as the dashboard V2, Partner
+// Details V2, Salon Category V2 and Partner Subscriptions V2.
+const SUBSCRIPTION_COLLECTED_SQL = `
+  SELECT store_id, COALESCE(SUM(subscription_deducted), 0) AS subscription_deducted
+  FROM InvoicePayouts
+  WHERE paid_at >= :fromDate AND paid_at < :toEnd AND subscription_deducted > 0
+  GROUP BY store_id`;
 
 // ── Analytics intelligence V2 (AnalyticsIntelligenceV2 page) ──
 // Salon profitability tiers by contribution margin %, and switching-risk
@@ -9131,19 +9139,26 @@ verifypartnerdetails: async (data) => {
 
   // Per-salon profitability for one window ({ from, end }). GMV = money paid
   // to the salon (ITEM_GMV_SQL, same as every other GMV), GloUp revenue = platform fees
-  // paid on served bookings + subscription fees deducted from payouts, contribution =
+  // paid on served bookings + subscription fees deducted from payouts marked
+  // paid in the window (SUBSCRIPTION_COLLECTED_SQL, same as the dashboard). A
+  // salon with only a subscription collection in the window is listed too, so
+  // the page's revenue adds up to the dashboard's. contribution =
   // revenue - CAC (important services: payout - payin), margin = contribution / GMV.
   getAnalyticsProfitRows: async (span) => {
     const rows = await adminDbController.connection.query(
       `
       SELECT base.store_id, s.id AS existing_store_id, s.name, s.logo, pa.area, pa.city,
              b.active_bookings, b.platform_fee, g.gmv, g.cac_spend, p.subscription_deducted
-      FROM (${MONTHLY_SALONS_SQL}) base
+      FROM (
+        ${MONTHLY_SALONS_SQL}
+        UNION
+        SELECT store_id FROM (${SUBSCRIPTION_COLLECTED_SQL}) sc
+      ) base
       LEFT JOIN Store s ON s.id = base.store_id
       LEFT JOIN PartnerAddress pa ON pa.id = s.address_id
       LEFT JOIN (${MONTHLY_BOOKINGS_SQL}) b ON b.store_id = base.store_id
       LEFT JOIN (${MONTHLY_ITEMS_SQL}) g ON g.store_id = base.store_id
-      LEFT JOIN (${MONTHLY_PAYOUTS_SQL}) p ON p.store_id = base.store_id
+      LEFT JOIN (${SUBSCRIPTION_COLLECTED_SQL}) p ON p.store_id = base.store_id
       `,
       {
         replacements: { fromDate: span.from, toEnd: span.end },
