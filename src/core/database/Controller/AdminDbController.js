@@ -362,19 +362,18 @@ const PAID_BOOKING_SQL = `a.payment_status IN ${PAID_PAYMENT_SQL}`;
 // time (bookings before the column existed were set to Rs 3).
 const PLATFORM_FEE_SQL = "COALESCE(a.platform_fee, 0)";
 const ACTIVE_BOOKING_SQL = `${PAID_BOOKING_SQL} AND a.status NOT IN ('cancelled', 'refunded')`;
-// Discount Gloup funds on an item - the dashboard / monthly report / analytics
-// CAC (0 for important services). List price and important flag come from the
-// booking-time snapshot on appointment_items, so later price edits don't
-// rewrite past CAC; the live StoreServices / Combo values are only a fallback
-// for rows the snapshot couldn't fill. (The invoice page's "Acquisition Cost"
-// still uses live prices - see getInvoiceDetailsForPartner.)
+// CAC of an item - the dashboard / monthly report / analytics CAC. Only
+// "important" services count: payout to the salon (list price) minus the
+// payin the customer was charged. Normal services and combos are 0 (client
+// rule, Dec 2026). Payout and the important flag come from the booking-time
+// snapshot on appointment_items, so later price edits don't rewrite past CAC;
+// the live StoreServices values are only a fallback for rows the snapshot
+// couldn't fill. (The invoice page's "Acquisition Cost" and the partner
+// services table compute their own figure - see getInvoiceDetailsForPartner.)
 const ITEM_CAC_SQL = `
   CASE
-    WHEN ss.id IS NOT NULL THEN
-      IF(COALESCE(ai.is_important, ss.important) = 1, 0,
-        GREATEST(0, COALESCE(ai.list_amount, ss.amount) - COALESCE(ai.service_amount, 0)))
-    WHEN cb.id IS NOT NULL THEN
-      GREATEST(0, COALESCE(ai.list_amount, cb.amount) - COALESCE(ai.service_amount, 0))
+    WHEN ss.id IS NOT NULL AND COALESCE(ai.is_important, ss.important, 0) = 1 THEN
+      GREATEST(0, COALESCE(ai.list_amount, ss.amount) - COALESCE(ai.service_amount, 0))
     ELSE 0
   END`;
 // What one item adds to GMV (dashboard V2): normal services and combos at
@@ -1920,9 +1919,9 @@ adminDbController.app = {
   //                   per item, normal services / combos at the charged
   //                   price, "important" services at their original price
   //                   (ITEM_GMV_SQL). No coupons, GST or platform fee.
-  //   cac_spend       the discount Gloup funds per booking: list price at
-  //                   booking time minus what the customer was charged, 0
-  //                   for "important" services (ITEM_CAC_SQL)
+  //   cac_spend       important services only: payout (list price at
+  //                   booking time) minus the payin the customer was
+  //                   charged; normal services and combos are 0 (ITEM_CAC_SQL)
   //   checkout_dropoffs  appointments whose payment failed/expired
   //                   (payment_status 'failed'), by created_at
   //   total_users / total_partners / active_subscriptions
@@ -9110,7 +9109,7 @@ verifypartnerdetails: async (data) => {
   // Per-salon profitability for one window ({ from, end }). Same money as
   // the monthly report: GMV = invoice value, GloUp revenue = platform fees
   // paid on served bookings + subscription fees deducted from payouts, contribution =
-  // revenue - CAC (Gloup-funded discounts), margin = contribution / GMV.
+  // revenue - CAC (important services: payout - payin), margin = contribution / GMV.
   getAnalyticsProfitRows: async (span) => {
     const rows = await adminDbController.connection.query(
       `
