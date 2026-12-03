@@ -109,7 +109,10 @@ async function sendMulticast(message) {
 }
 
 let defaultAuth = await firebaseAdmin.auth();
-await verifyFirebaseCredential();
+// Tests set DISABLE_FCM_VERIFY=true so importing this module never calls Google.
+if (process.env.DISABLE_FCM_VERIFY !== "true") {
+    await verifyFirebaseCredential();
+}
 
 export const FirebaseService = {
     notify: async (tokens, notification, fcmoptions) => {

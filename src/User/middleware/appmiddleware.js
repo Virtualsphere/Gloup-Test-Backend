@@ -12,6 +12,11 @@ import dotenv from "dotenv";
 import { addfavourites, deletereview, getwalletamount, initiaterefund, topsaloons } from "../controller/userappcontroller.js";
 import { connection } from "../../core/database/connection.js";
 import { sendBookingConfirmedNotifications } from "../../core/utils/bookingNotifications.js";
+import { creditUserWallet, debitUserWallet, debitUpToUserWallet, InsufficientFundsError } from "../../core/services/walletService.js";
+import { creditVerifiedTopUp, registerTopUpOrder, TopUpError } from "../../core/services/walletTopupService.js";
+import { verifyPayment } from "../../core/services/razorpayVerify.js";
+import { finalizeBookingPayment } from "../../core/services/bookingPaymentService.js";
+import { withBookingReservation, SlotFullError, SlotNotFoundError, CouponLimitError } from "../../core/services/bookingGuards.js";
 import axios from "axios";
 import { formatNearbyStores, formatSalonList, formatTopSalons, formatSalonResponse, formatCouponResponse, formatWelcomeOffer, formatReviewListV2 } from "../../core/services/ResponseFormatter.js";
 import { broadcastNewBooking } from "../../core/utils/sseManager.js";
@@ -475,10 +480,7 @@ userappmiddleware.user = {
                 }
                 const add_amount = 10;
 
-                const update_wallet = await userDbController.app.addwallet_1(add_amount, founduser.id);
-                if (!update_wallet) {
-                    throw Error.SomethingWentWrong("could not update wallet")
-                }
+                await creditUserWallet({ userId: founduser.id, amount: add_amount });
 
 
                 const description = `${founduser.firstname} Joined`;
@@ -1195,13 +1197,14 @@ userappmiddleware.user = {
                         }
                     }
 
-                    // Update the user's wallet with the remaining amount
-                    const updatewallet = await userDbController.app.updatewallet(remaining_wallet, user.id);
-
-
-                    const description = "appointment booked"
-                    // Add logs for the transaction
-                    const addlogs = await userDbController.app.addlogs(total, user.id, "debit", description);
+                    // Atomic guarded debit inside the order transaction (the old
+                    // read-modify-write let two requests spend the same balance).
+                    await debitUserWallet({
+                        userId: user.id,
+                        amount: final_total,
+                        description: "appointment booked",
+                        transaction,
+                    });
                     // Commit the transaction to the database
 
                     await transaction.commit();
@@ -1254,8 +1257,8 @@ userappmiddleware.user = {
                             const additems = await userDbController.app.addcomboitems(body, user.id, item.id, item.amount, appointment.id, transaction);
                         }
                     }
-                    // Update the user's wallet with the remaining amount
-                    const updatewallet = await userDbController.app.updatewallet(remaining_wallet, user.id);
+                    // Take what the wallet actually holds, atomically.
+                    await debitUpToUserWallet({ userId: user.id, transaction });
 
                     await transaction.commit();
 
@@ -1310,6 +1313,9 @@ userappmiddleware.user = {
             console.log("🚀 ~ error:", error)
             if (transaction) {
                 await transaction.rollback();
+            }
+            if (error instanceof InsufficientFundsError) {
+                throw badRequest("Insufficient wallet balance");
             }
 
             throw Error.SomethingWentWrong("could not add shippping address")
@@ -1447,6 +1453,7 @@ userappmiddleware.user = {
                 );
             }
 
+            let slotCapacity = 1;
             if (slot_id) {
                 const slotBlocked =
                     await userDbController.app.isSlotBlockedOnDate(
@@ -1467,6 +1474,8 @@ userappmiddleware.user = {
                 if (getactive && getactive.quantity) {
                     quantity = parseInt(getactive.quantity, 10) || 1;
                 }
+                slotCapacity = quantity;
+                // Fast-fail only; the authoritative check runs under a slot lock below.
                 const occupied =
                     await userDbController.app.countOccupyingAppointmentsForSlot(
                         resolvedStoreId,
@@ -1483,11 +1492,13 @@ userappmiddleware.user = {
 
             let finalTotal = calculatedSubTotal;
             let couponDiscountApplied = 0;
+            let couponUsageLimit = 0;
 
             // Handle Discount
             if (is_discounted && discount_id) {
                 const discount = await userDbController.app.getdiscount(discount_id);
                 if (discount) {
+                    couponUsageLimit = Number(discount.usage_limit) || 0;
                     const usageCount = await userDbController.app.getCouponUsageCountv2(discount_id, user.id);
                     if (discount.usage_limit > 0 && usageCount >= discount.usage_limit) {
                         throw Error.SomethingWentWrong("Coupon usage limit exceeded");
@@ -1521,9 +1532,7 @@ userappmiddleware.user = {
             });
             razorpayOrderId = rzpOrder.id;
 
-            transaction = await connection.transaction();
-
-            // 2. Handle Guest Booking
+            // 2. Handle Guest Booking (before the transaction: keep the slot lock short)
             let actualGuestId = guest_id;
             if (booking_for !== "myself" && !guest_id && guest_name) {
                 const cleanGuestPhone = normalizeIndianMobileNumber(guest_phone);
@@ -1535,62 +1544,86 @@ userappmiddleware.user = {
                 }, user.id);
                 actualGuestId = newGuest.id;
             }
+            const bookingLocation = await userDbController.app.getBookingLocationSnapshot(user.id, resolvedStoreId);
 
-            // 3. Create Appointment
-            const appointmentData = {
-                store_id: resolvedStoreId,
-                user_id: user.id,
-                booking_date: booking_date,
-                amount: totalWithTaxes,
-                slot_id: slot_id, // Assuming it maps to BIGINT or handled by DB
-                is_combo: is_combo,
-                profesional_id: professional_id,
-                razorpay_id: razorpayOrderId,
-                payment_status: paymentStatus,
-                is_wallet: is_wallet,
-                is_discounted: is_discounted,
-                discounted_amount: finalTotal,
-                discount_id: discount_id,
-                gst: 5,
-                platform_fee: platformFeeAmount,
-                status: "booked",
-                booking_for: booking_for || "myself",
-                guest_id: actualGuestId,
-                customer_name: contact.name,
-                customer_phone: contact.phone,
-                customer_email: contact.email,
-                created_at: new Date(),
-                updated_at: new Date()
-            };
+            // Slot capacity and coupon limits are enforced under row locks in the
+            // same transaction that inserts the booking (no check-then-act gap).
+            const appointment = await withBookingReservation(
+                {
+                    userId: user.id,
+                    storeId: resolvedStoreId,
+                    slotId: slot_id || null,
+                    date: booking_date,
+                    capacity: slotCapacity,
+                    couponId: is_discounted && discount_id ? discount_id : null,
+                    usageLimit: couponUsageLimit,
+                },
+                async (txn) => {
+                    // 3. Create Appointment
+                    const appointmentData = {
+                        store_id: resolvedStoreId,
+                        user_id: user.id,
+                        booking_date: booking_date,
+                        amount: totalWithTaxes,
+                        slot_id: slot_id, // Assuming it maps to BIGINT or handled by DB
+                        is_combo: is_combo,
+                        profesional_id: professional_id,
+                        razorpay_id: razorpayOrderId,
+                        payment_status: paymentStatus,
+                        is_wallet: is_wallet,
+                        is_discounted: is_discounted,
+                        discounted_amount: finalTotal,
+                        discount_id: discount_id,
+                        gst: 5,
+                        platform_fee: platformFeeAmount,
+                        status: "booked",
+                        booking_for: booking_for || "myself",
+                        guest_id: actualGuestId,
+                        customer_name: contact.name,
+                        customer_phone: contact.phone,
+                        customer_email: contact.email,
+                        created_at: new Date(),
+                        updated_at: new Date()
+                    };
 
-            const appointment = await userDbController.app.createOrderV2(appointmentData, transaction);
+                    const appointment = await userDbController.app.createOrderV2(appointmentData, txn, bookingLocation);
 
-            // 4. Add Items
-            const items = [];
-            resolvedDbServices.forEach(s => {
-                items.push({
-                    appointment_id: appointment.id,
-                    service_id: s.id,
-                    service_amount: (s.discounted_amount > 0 ? s.discounted_amount : s.amount),
-                    list_amount: s.amount,
-                    is_important: !!s.important
-                });
+                    // 4. Add Items
+                    const items = [];
+                    resolvedDbServices.forEach(s => {
+                        items.push({
+                            appointment_id: appointment.id,
+                            service_id: s.id,
+                            service_amount: (s.discounted_amount > 0 ? s.discounted_amount : s.amount),
+                            list_amount: s.amount,
+                            is_important: !!s.important
+                        });
+                    });
+                    dbCombos.forEach(c => {
+                        items.push({
+                            appointment_id: appointment.id,
+                            combo_id: c.id,
+                            service_amount: c.amount,
+                            list_amount: c.amount
+                        });
+                    });
+
+                    if (items.length > 0) {
+                        await userDbController.app.addAppointmentItemsV2(items, txn);
+                    }
+
+                    return appointment;
+                }
+            ).catch((error) => {
+                // Same messages the pre-checks use, so the app sees no difference.
+                if (error instanceof SlotFullError || error instanceof SlotNotFoundError) {
+                    throw Error.BadRequest(error.message);
+                }
+                if (error instanceof CouponLimitError) {
+                    throw Error.SomethingWentWrong(error.message);
+                }
+                throw error;
             });
-            dbCombos.forEach(c => {
-                items.push({
-                    appointment_id: appointment.id,
-                    combo_id: c.id,
-                    service_amount: c.amount,
-                    list_amount: c.amount
-                });
-            });
-
-            if (items.length > 0) {
-                await userDbController.app.addAppointmentItemsV2(items, transaction);
-            }
-
-
-            await transaction.commit();
 
             return {
                 order_id: appointment.id,
@@ -1598,7 +1631,7 @@ userappmiddleware.user = {
                 amount: totalWithTaxes,
                 currency: "INR",
                 booking_date: booking_date,
-                status: appointmentData.status,
+                status: "booked",
                 pricing: {
                     subtotal: calculatedSubTotal,
                     coupon_discount: couponDiscountApplied,
@@ -1618,7 +1651,6 @@ userappmiddleware.user = {
     },
 
     paymentsuccessV2: async ({ body, user }) => {
-        let transaction;
         try {
             const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = body;
 
@@ -1636,60 +1668,55 @@ userappmiddleware.user = {
                 paymentId: razorpay_payment_id || appointment.payment_id || null,
                 paidAt: new Date().toISOString(),
             };
+            const confirmed = {
+                success: true,
+                message: "Payment successfully verified and order confirmed",
+                data: confirmationData,
+            };
 
             if (
                 appointment.payment_status === "success" ||
                 appointment.payment_status === "sucssess"
             ) {
-                return {
-                    success: true,
-                    message: "Payment successfully verified and order confirmed",
-                    data: confirmationData,
-                };
+                return confirmed;
             }
 
-            transaction = await connection.transaction();
+            // The signature used to be stored without being checked. Prove the
+            // payment is real before the booking is marked paid.
+            const verification = await verifyPayment({
+                orderId: razorpay_order_id,
+                paymentId: razorpay_payment_id,
+                signature: razorpay_signature,
+                expectedAmountPaise: Math.round(Number(appointment.amount) * 100),
+            });
+            if (!verification.ok) {
+                console.warn(`[paymentsuccessV2] verification failed for order ${razorpay_order_id}: ${verification.reason}`);
+                throw badRequest("Payment could not be verified");
+            }
 
-            const rowsUpdated = await userDbController.app.updatebooking(
-                razorpay_order_id,
-                razorpay_payment_id,
-                razorpay_signature
-            );
+            const outcome = await finalizeBookingPayment({
+                razorpayOrderId: razorpay_order_id,
+                razorpayPaymentId: razorpay_payment_id,
+                razorpaySignature: razorpay_signature,
+                userId: user.id,
+            });
 
-            if (rowsUpdated) {
-                if (appointment.is_discounted && appointment.discount_id) {
-                    const couponUsage = await userDbController.app.getCouponUsageCount1(
-                        { coupon_id: appointment.discount_id },
-                        user.id
-                    );
-                    if (!couponUsage) {
-                        await userDbController.app.addUsedCoupons(
-                            appointment.discount_id,
-                            user.id
-                        );
-                    }
-                }
-
+            if (outcome.result === "late_unavailable") {
+                throw badRequest(
+                    "Your payment was received after the slot hold expired and the slot is no longer available. Our team will refund you."
+                );
+            }
+            if (outcome.result === "paid") {
                 broadcastNewBooking({
                     id: appointment.id,
                     payable_amount: appointment.amount,
                     status: "booked",
                 });
-
-                await sendBookingConfirmedNotifications(appointment);
-                await sendBookingConfirmedWhatsApp(appointment.id);
             }
 
-            await transaction.commit();
-
-            return {
-                success: true,
-                message: "Payment successfully verified and order confirmed",
-                data: confirmationData,
-            };
+            return confirmed;
         } catch (error) {
             console.error("paymentsuccessV2 ERROR:", error);
-            if (transaction) await transaction.rollback();
             throw error;
         }
     },
@@ -1873,7 +1900,6 @@ userappmiddleware.user = {
     },
 
     paymentsucssess: async ({ body, user }) => {
-        console.log("🚀 ~ paymentsucssess: ~ body:", body)
         try {
             const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = body;
 
@@ -1889,24 +1915,28 @@ userappmiddleware.user = {
                 return "payment sucssessfull";
             }
 
-            const response = await userDbController.app.updatebooking(razorpay_order_id, razorpay_payment_id, razorpay_signature, user.id, getbooking.store_id);
-            console.log("🚀 ~ response:", response)
-
-            if (!response) {
-                return "payment sucssessfull";
+            const verification = await verifyPayment({
+                orderId: razorpay_order_id,
+                paymentId: razorpay_payment_id,
+                signature: razorpay_signature,
+                expectedAmountPaise: Math.round(Number(getbooking.amount) * 100),
+            });
+            if (!verification.ok) {
+                console.warn(`[paymentsucssess] verification failed for order ${razorpay_order_id}: ${verification.reason}`);
+                throw badRequest("Payment could not be verified");
             }
 
-            const getdata = await userDbController.app.getordredetails(razorpay_order_id);
-            console.log("🚀 ~ getdata:", getdata)
-
-            await userDbController.app.addwalletamount(getdata.store_id, getdata.amount);
-
-            await sendBookingConfirmedNotifications(getdata);
-            await sendBookingConfirmedWhatsApp(getdata.id);
+            // Same finalisation as the webhook and /v2/paymentsuccess.
+            await finalizeBookingPayment({
+                razorpayOrderId: razorpay_order_id,
+                razorpayPaymentId: razorpay_payment_id,
+                razorpaySignature: razorpay_signature,
+                userId: user.id,
+            });
 
             return "payment sucssessfull"
         } catch (error) {
-            ////console.log("🚀 ~ paymentsucssess: ~ error:", error)
+            if (error?.code === "bad-request") throw error;
             throw Error.SomethingWentWrong("Payment Failed");
         }
     },
@@ -2082,20 +2112,25 @@ userappmiddleware.user = {
     },
     addwallet: async ({ body, user }) => {
         try {
-            const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = body.response;
+            const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = body.response || {};
 
-            const updatewallet = await userDbController.app.addwallet(body, user.id);
-
-            const amount = body.amount;
-
-            const type = 'credit'
-
-            const description = "amount added to wallet"
-
-            const updatelogs = await userDbController.app.addlogs(amount, user.id, type, description);
+            // The credit needs a real captured payment, uses the amount Razorpay
+            // reports (never body.amount) and is idempotent per payment.
+            await creditVerifiedTopUp({
+                userId: user.id,
+                razorpayOrderId: razorpay_order_id,
+                razorpayPaymentId: razorpay_payment_id,
+                razorpaySignature: razorpay_signature || null,
+                clientAmount: body.amount,
+            });
 
             return "wallet added sucssesfully"
         } catch (error) {
+            if (error instanceof TopUpError) {
+                console.warn("[addwallet] rejected:", error.message);
+                throw badRequest(error.message);
+            }
+            console.error("[addwallet] error:", error);
             throw Error.SomethingWentWrong();
         }
     },
@@ -2174,6 +2209,8 @@ userappmiddleware.user = {
             const res = await razorpay.orders.create({ amount, currency })
             const razorpay_id = res.id
 
+            // Remember whose top-up this order is, so only they can credit it.
+            await registerTopUpOrder({ userId: user.id, razorpayOrderId: razorpay_id, amountRupees: amount / 100 });
 
             return { order_id: razorpay_id }
 
@@ -2621,7 +2658,8 @@ userappmiddleware.user = {
         }
         const allowedSorts = ["distance", "rating", "price_asc", "price_desc"];
         const parsedPage = page ? Math.max(1, Number(page)) : 1;
-        const parsedLimit = limit ? Math.max(1, Number(limit)) : 10;
+        // Capped like get-all-stores so a client can never ask for an unbounded page.
+        const parsedLimit = limit ? Math.min(50, Math.max(1, Number(limit) || 10)) : 10;
         const radius = 10;
 
         // Gender filter logic:

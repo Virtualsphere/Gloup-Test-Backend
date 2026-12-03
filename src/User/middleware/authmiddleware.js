@@ -1,4 +1,5 @@
 import require from "requirejs";
+import { getCachedAuthUser } from "../../core/utils/userCache.js";
 import * as Error from "../../core/errors/ErrorConstant.js";
 import { PayloadCompiler } from "../../core/inc/access/PayloadCompiler.js";
 import { authentications } from "../../core/utils/jwt.js";
@@ -379,7 +380,7 @@ userauthmiddleware.user = {
         //decode token
         const decoded = await authentications.verifyUserJWT(findSession.Token);
         if (decoded != null && decoded != undefined && decoded.status == "active") {
-          const foundUser = await userDbController.auth.checkUserIdExists(decoded);
+          const foundUser = await getCachedAuthUser(decoded.id, () => userDbController.auth.checkUserIdExists(decoded));
           if (foundUser != null && foundUser != undefined && Object.keys(foundUser).length != 0 && foundUser.status === "active") {
             return foundUser;
           } else {
@@ -415,7 +416,7 @@ userauthmiddleware.user = {
         //decode token
         const decoded = await authentications.verifyUserJWT(findSession.Token);
         if (decoded != null && decoded != undefined && decoded.status == "active") {
-          const foundUser = await userDbController.auth.checkUserIdExists(decoded);
+          const foundUser = await getCachedAuthUser(decoded.id, () => userDbController.auth.checkUserIdExists(decoded));
           if (foundUser != null && foundUser != undefined && Object.keys(foundUser).length != 0 && foundUser.status === "active") {
             return foundUser;
           } else {

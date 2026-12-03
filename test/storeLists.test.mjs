@@ -1,0 +1,107 @@
+import { test, before, after, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { setupDatabase, resetTables, shutdown } from "./helpers/db.mjs";
+
+// These tests import the real user DB controller, which initialises Firebase from
+// config/firebase.json (git-ignored). Without that file they are skipped.
+let M, connection, redis, controller, skipReason = null;
+
+before(async () => {
+  ({ models: M, connection, redisClient: redis } = await setupDatabase());
+  try {
+    ({ userDbController: controller } = await import("../src/core/database/Controller/userDbController.js"));
+  } catch (error) {
+    skipReason = `controller could not be imported (${error.code || error.message})`;
+  }
+});
+after(shutdown);
+beforeEach(async () => {
+  await resetTables(["Store", "PartnerAddress", "StoreServices", "Favourites", "User", "Reviews"]);
+  await redis.flushDb();
+});
+
+const mkStore = async (name, lat, lng) => {
+  const s = await M.Store.create({ name, status: "active", completion_status: "completed", store_type: "unisex" });
+  await connection.query(
+    "INSERT INTO PartnerAddress (store_id, status, latitude, longitude, location, addressLine1, city, area) VALUES (?, 'active', ?, ?, ST_GeomFromText(?), 'a', 'Chennai', 'Adyar')",
+    { replacements: [s.id, lat, lng, `POINT(${lng} ${lat})`] }
+  );
+  await M.StoreServices.create({ store_id: s.id, service_name: "Haircut", amount: 200, discounted_amount: 150, status: "active", priority: 1 });
+  return s;
+};
+const mkUser = (n) => M.User.create({ firstname: n, phone: String(Math.random()).slice(2, 12), status: "active" });
+const flags = (r) => Object.fromEntries(r.rawData.map((x) => [x.name, Number(x.isFavorite)]));
+const nearbyArgs = (userId) => ({ latitude: 13.0827, longitude: 80.2707, gender: null, radius: 10, user_id: userId, limit: 10, page: 1 });
+
+test("nearby: user B never sees user A's favourites, and the shared cache holds none", async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  const one = await mkStore("Near One", 13.0827, 80.2707);
+  await mkStore("Near Two", 13.09, 80.28);
+  const [a, b] = [await mkUser("A"), await mkUser("B")];
+  await M.Favourites.create({ user_id: a.id, store_id: one.id, status: "active" });
+
+  const ra = await controller.app.getNearbyStoresv2(nearbyArgs(a.id)); // fills the cache
+  const rb = await controller.app.getNearbyStoresv2(nearbyArgs(b.id)); // served from the cache
+  const anon = await controller.app.getNearbyStoresv2(nearbyArgs(null));
+
+  assert.deepEqual(flags(ra), { "Near One": 1, "Near Two": 0 });
+  assert.deepEqual(flags(rb), { "Near One": 0, "Near Two": 0 });
+  assert.deepEqual(flags(anon), { "Near One": 0, "Near Two": 0 });
+
+  const keys = await redis.keys("nearby_v8_*");
+  assert.equal(keys.length, 1, "one shared entry for all users");
+  assert.ok(!(await redis.get(keys[0])).includes('"isFavorite":1'));
+});
+
+test("nearby: stores outside the radius are excluded and the count matches the page", async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  await mkStore("Near One", 13.0827, 80.2707);
+  await mkStore("Far Away", 19.076, 72.8777);
+  const r = await controller.app.getNearbyStoresv2(nearbyArgs(null));
+  assert.deepEqual(r.rawData.map((x) => x.name), ["Near One"]);
+  assert.equal(r.totalRecords, 1);
+});
+
+test("all-salons: favourites are per user, search is never cached, maxDistance filters", async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  const one = await mkStore("Near One", 13.0827, 80.2707);
+  await mkStore("Near Two", 13.09, 80.28);
+  await mkStore("Far Away", 19.076, 72.8777);
+  const [a, b] = [await mkUser("A"), await mkUser("B")];
+  await M.Favourites.create({ user_id: a.id, store_id: one.id, status: "active" });
+
+  const q = (userId, extra = {}) => controller.app.getAllSalons({ page: 1, limit: 10, lat: 13.0827, lng: 80.2707, userId, ...extra });
+  const sa = await q(a.id);
+  const sb = await q(b.id);
+  assert.equal(Number(flags(sa)["Near One"]), 1);
+  assert.equal(Number(flags(sb)["Near One"]), 0);
+  assert.equal(sa.totalRecords, 3);
+  const keys = await redis.keys("salons_v10_*");
+  assert.equal(keys.length, 1);
+  assert.ok(!(await redis.get(keys[0])).includes('"isFavorite":1'));
+
+  await q(a.id, { search: "Near" });
+  assert.equal((await redis.keys("salons_v10_*")).length, 1, "search results are not cached");
+
+  const near = await q(a.id, { maxDistance: 5 });
+  assert.equal(near.totalRecords, 2);
+});
+
+test("a concurrent burst on a cold key hits MySQL once (single-flight)", async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  await mkStore("Near One", 13.0827, 80.2707);
+
+  const original = connection.query.bind(connection);
+  let listQueries = 0;
+  connection.query = (sql, ...rest) => {
+    if (typeof sql === "string" && sql.includes("ST_Distance_Sphere")) listQueries += 1;
+    return original(sql, ...rest);
+  };
+  try {
+    const results = await Promise.all(Array.from({ length: 25 }, () => controller.app.getNearbyStoresv2(nearbyArgs(null))));
+    assert.ok(results.every((r) => r.totalRecords === 1));
+    assert.equal(listQueries, 2, "one list query + one count query, not 25 of each");
+  } finally {
+    connection.query = original;
+  }
+});

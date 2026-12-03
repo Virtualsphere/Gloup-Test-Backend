@@ -2123,7 +2123,8 @@ partnerappmiddleware.addstore = {
         category_id: partnerappmiddleware.addstore._parseJsonField(
           body.category_id,
         ),
-        wallet_remaining: body.wallet_remaining,
+        // wallet_remaining is intentionally NOT writable here: it is the salon's
+        // payout balance, changed only by bookings (credit) and admin payouts (debit).
         description: body.description,
         deviceId: body.deviceId,
         about: body.about,

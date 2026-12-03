@@ -8,6 +8,8 @@ import { messagingFunction } from "../../core/utils/msg91.js";
 var CryptoJS = require("crypto-js");
 import dotenv from "dotenv";
 import { adminDbController } from "../../core/database/Controller/AdminDbController.js";
+import { connection } from "../../core/database/connection.js";
+import { debitStoreWallet, InsufficientFundsError } from "../../core/services/walletService.js";
 import { userDbController } from "../../core/database/Controller/userDbController.js";
 import { addbanner, addcategory, deletecategory, getallcategory, getallcoupons, getallsubscription, getBookings, getBookingsDetails, getrefundrequests, updateuser, getBookingsDetailsById, downloadBookingPDF, getallpartner } from "../controller/adminappcontroller.js";
 import { partnerDbController } from "../../core/database/Controller/partnerDbController.js";
@@ -2844,27 +2846,30 @@ await Promise.all(
         }
     },
     addpayouts: async ({ body, user }) => {
+        // Guarded debit + ledger row in ONE transaction. Before, the new balance
+        // was written first and only then checked, so an oversized payout left a
+        // negative wallet behind (and two payouts could both pass the check).
+        const transaction = await connection.transaction();
         try {
-            const get_wallet = await adminDbController.app.getwallet(body.store_id);
+            const { before, after } = await debitStoreWallet({
+                storeId: body.store_id,
+                amount: body.amount,
+                transaction,
+            });
 
-            let remainig_balance = get_wallet.wallet_remaining - body.amount;
-
-            const update_wallet = await adminDbController.app.updatewallet(body, remainig_balance);
-            if (remainig_balance < 0) {
-                throw Error.NotFound("Amount exceeds wallet balance");
-            }
-
-            const adddata = await adminDbController.app.addpayouts(body, remainig_balance, get_wallet.wallet_remaining);
+            const adddata = await adminDbController.app.addpayouts(body, after, before, transaction);
             if (!adddata) {
                 throw Error.NotFound("Failed to add payouts");
             }
 
-
-
-
+            await transaction.commit();
             return "Payouts added successfully";
 
         } catch (error) {
+            await transaction.rollback();
+            if (error instanceof InsufficientFundsError) {
+                throw Error.BadRequest("Amount exceeds wallet balance");
+            }
             throw Error.SomethingWentWrong("Failed to add payouts");
         }
 
