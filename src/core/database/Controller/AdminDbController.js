@@ -363,34 +363,54 @@ const PAID_BOOKING_SQL = `a.payment_status IN ${PAID_PAYMENT_SQL}`;
 // time (bookings before the column existed were set to Rs 3).
 const PLATFORM_FEE_SQL = "COALESCE(a.platform_fee, 0)";
 const ACTIVE_BOOKING_SQL = `${PAID_BOOKING_SQL} AND a.status NOT IN ('cancelled', 'refunded')`;
-// Discount Gloup funds on an item - the dashboard / monthly report / analytics
-// CAC (0 for important services). List price and important flag come from the
-// booking-time snapshot on appointment_items, so later price edits don't
-// rewrite past CAC; the live StoreServices / Combo values are only a fallback
-// for rows the snapshot couldn't fill. (The invoice page's "Acquisition Cost"
-// still uses live prices - see getInvoiceDetailsForPartner.)
+// CAC of an item - the dashboard / monthly report / analytics CAC. Only
+// "important" services count: payout to the salon (list price) minus the
+// payin the customer was charged. Normal services and combos are 0 (client
+// rule, Dec 2026). Payout and the important flag come from the booking-time
+// snapshot on appointment_items, so later price edits don't rewrite past CAC;
+// the live StoreServices values are only a fallback for rows the snapshot
+// couldn't fill. (The invoice page's "Acquisition Cost" and the partner
+// services table compute their own figure - see getInvoiceDetailsForPartner.)
 const ITEM_CAC_SQL = `
   CASE
-    WHEN ss.id IS NOT NULL THEN
-      IF(COALESCE(ai.is_important, ss.important) = 1, 0,
-        GREATEST(0, COALESCE(ai.list_amount, ss.amount) - COALESCE(ai.service_amount, 0)))
-    WHEN cb.id IS NOT NULL THEN
-      GREATEST(0, COALESCE(ai.list_amount, cb.amount) - COALESCE(ai.service_amount, 0))
+    WHEN ss.id IS NOT NULL AND COALESCE(ai.is_important, ss.important, 0) = 1 THEN
+      GREATEST(0, COALESCE(ai.list_amount, ss.amount) - COALESCE(ai.service_amount, 0))
     ELSE 0
   END`;
-// What one item adds to GMV (dashboard V2): normal services and combos at
-// what the customer was charged (after the service discount, before any
-// coupon), "important" services at their original price. Both come from the
-// booking-time snapshot - the same numbers as the booking details' service
-// lines - with the live StoreServices values only as a fallback. GST and the
-// platform fee are never part of it.
-const ITEM_GMV_SQL = `
+// GMV = the money actually paid to partners (client rule, Dec 2026): the
+// invoice value of their bookings minus the subscription fee deducted from
+// the payout, counted only once that salon-day's payout is marked paid.
+//
+// Payouts exist per salon per day (InvoicePayouts, unique store_id +
+// invoice_date), so each item gets its day's paid share,
+//   paid share = amount paid / (amount paid + subscription deducted),
+// which lets per-service / category / hour / area breakdowns add up to the
+// payouts. A day not paid yet (or whose payout was undone) counts 0; a day
+// taken wholly by the subscription counts 0. Needs aliases a (appointments).
+const PAID_SHARE_SQL = `
+  COALESCE((
+    SELECT IF(COALESCE(ip.amount, 0) + COALESCE(ip.subscription_deducted, 0) > 0,
+      COALESCE(ip.amount, 0) / (COALESCE(ip.amount, 0) + COALESCE(ip.subscription_deducted, 0)), 0)
+    FROM InvoicePayouts ip
+    WHERE ip.store_id = a.store_id AND ip.invoice_date = DATE(a.booking_date)
+  ), 0)`;
+// An item's invoice value: normal services and combos at what the customer
+// was charged (after the service discount, before any coupon), "important"
+// services at their original price. Both come from the booking-time
+// snapshot - the same numbers as the booking details' service lines - with
+// the live StoreServices values only as a fallback. GST and the platform fee
+// are never part of it.
+const ITEM_INVOICE_VALUE_SQL = `
   CASE
     WHEN ai.service_id IS NULL AND ai.combo_id IS NULL THEN 0
     WHEN ai.service_id IS NOT NULL AND COALESCE(ai.is_important, ss.important, 0) = 1
       THEN COALESCE(ai.list_amount, ss.amount, ai.service_amount, 0)
     ELSE COALESCE(ai.service_amount, 0)
   END`;
+// What one item adds to GMV, used by every page that shows GMV (Dashboard,
+// Analytics Intelligence, Partner Details, Booking / Service / Salon
+// Category Intelligence, Salon Heatmap) and the averages built on it.
+const ITEM_GMV_SQL = `((${ITEM_INVOICE_VALUE_SQL}) * ${PAID_SHARE_SQL})`;
 const MONTHLY_REPORT_SORTS = {
   bookings_desc: "COALESCE(b.total_bookings, 0) DESC, s.name ASC",
   bookings_asc: "COALESCE(b.total_bookings, 0) ASC, s.name ASC",
@@ -449,6 +469,7 @@ const MONTHLY_ITEMS_SQL = `
     COALESCE(SUM(${INVOICE_ITEM_GROSS_SQL}), 0) AS gross,
     COUNT(DISTINCT a.id) AS orders,
     COALESCE(SUM(CASE WHEN ${ACTIVE_BOOKING_SQL} THEN ${ITEM_CAC_SQL} END), 0) AS cac_spend,
+    COALESCE(SUM(CASE WHEN ${ACTIVE_BOOKING_SQL} THEN ${ITEM_GMV_SQL} END), 0) AS gmv,
     COUNT(DISTINCT CASE WHEN ${ACTIVE_BOOKING_SQL} THEN a.id END) AS cac_bookings
   FROM appointments a
   INNER JOIN appointment_items ai ON ai.appointment_id = a.id
@@ -468,6 +489,14 @@ const MONTHLY_SALONS_SQL = `
   FROM appointments a
   WHERE a.booking_date >= :fromDate AND a.booking_date < :toEnd
     AND (${PAID_BOOKING_SQL} OR a.status NOT IN ('cancelled', 'refunded'))`;
+// Subscription fees collected (deducted from payouts) per salon, by the day
+// the payout was marked paid - the same rule as the dashboard V2, Partner
+// Details V2, Salon Category V2 and Partner Subscriptions V2.
+const SUBSCRIPTION_COLLECTED_SQL = `
+  SELECT store_id, COALESCE(SUM(subscription_deducted), 0) AS subscription_deducted
+  FROM InvoicePayouts
+  WHERE paid_at >= :fromDate AND paid_at < :toEnd AND subscription_deducted > 0
+  GROUP BY store_id`;
 
 // ── Analytics intelligence V2 (AnalyticsIntelligenceV2 page) ──
 // Salon profitability tiers by contribution margin %, and switching-risk
@@ -1916,14 +1945,14 @@ adminDbController.app = {
   //                   collected, i.e. deducted from payouts, by when the
   //                   payout was marked paid — the subscriptions page's
   //                   "collected"
-  //   gmv             value of what customers booked, on paid bookings
-  //                   that weren't cancelled/refunded, by booking_date:
-  //                   per item, normal services / combos at the charged
-  //                   price, "important" services at their original price
+  //   gmv             money paid to partners for paid bookings that
+  //                   weren't cancelled/refunded, by booking_date: the
+  //                   invoice value minus the subscription deducted, only
+  //                   for salon-days whose payout is marked paid
   //                   (ITEM_GMV_SQL). No coupons, GST or platform fee.
-  //   cac_spend       the discount Gloup funds per booking: list price at
-  //                   booking time minus what the customer was charged, 0
-  //                   for "important" services (ITEM_CAC_SQL)
+  //   cac_spend       important services only: payout (list price at
+  //                   booking time) minus the payin the customer was
+  //                   charged; normal services and combos are 0 (ITEM_CAC_SQL)
   //   checkout_dropoffs  appointments whose payment failed/expired
   //                   (payment_status 'failed'), by created_at
   //   total_users / total_partners / active_subscriptions
@@ -4153,9 +4182,10 @@ getBookingsListV2: async (data = {}) => {
   }
 },
 
-// Salons ranked by revenue for a date range (bookings page "Top Performing
-// Salon"). Same definitions as the dashboard V2: bookings = paid
-// appointments, revenue = discounted_amount of completed ones.
+// Salons ranked by GMV for a date range (bookings page "Top Performing
+// Salon"). bookings = paid appointments; revenue = GMV (ITEM_GMV_SQL, the
+// same rule as every other GMV: money paid to the salon, on paid bookings
+// that weren't cancelled/refunded).
 getTopSalonsByDateRange: async (data = {}) => {
   try {
     if (!isValidDate(String(data.fromDate || "")) || !isValidDate(String(data.toDate || ""))) {
@@ -4174,11 +4204,13 @@ getTopSalonsByDateRange: async (data = {}) => {
         d.name AS salon_name,
         f.area AS salon_area,
         f.city AS salon_city,
-        COUNT(a.id) AS bookings,
-        COALESCE(SUM(CASE WHEN a.status = 'completed' THEN a.discounted_amount END), 0) AS revenue
+        COUNT(DISTINCT a.id) AS bookings,
+        COALESCE(SUM(CASE WHEN a.status NOT IN ('cancelled', 'refunded') THEN ${ITEM_GMV_SQL} END), 0) AS revenue
       FROM appointments a
       INNER JOIN Store d ON a.store_id = d.id
       LEFT JOIN PartnerAddress f ON d.address_id = f.id
+      LEFT JOIN appointment_items ai ON ai.appointment_id = a.id
+      LEFT JOIN StoreServices ss ON ai.service_id = ss.id
       WHERE a.${dateColumn} >= :fromDate AND a.${dateColumn} < :toDateEnd
         AND a.payment_status IN ('success', 'sucssess')
       GROUP BY d.id, d.name, f.area, f.city
@@ -4203,16 +4235,14 @@ getTopSalonsByDateRange: async (data = {}) => {
   }
 },
 // Revenue + booking-hour summary for the bookings V2 page.
-//   revenue            invoice rule (getInvoiceDetailsForPartner /
-//                      ...Monthly): every non-cancelled appointment in the
-//                      range, each item priced at the full service price if
-//                      the service is "important", otherwise at what was
-//                      charged (appointment_items.service_amount); items with
-//                      no service/combo are skipped; no GST. Summed over all
-//                      salons it equals the sum of their invoices.
-//   invoiced_bookings  appointments that contributed to revenue
+//   revenue            GMV (shown as "Total GMV"): ITEM_GMV_SQL, the same rule
+//                      as every other GMV - money paid to partners (invoice
+//                      value minus subscription deducted, only for salon-days
+//                      whose payout is marked paid), on paid bookings that
+//                      weren't cancelled/refunded, by the page's date basis
+//   invoiced_bookings  paid, not cancelled/refunded bookings in the range
 //   avg_order_value    revenue / invoiced_bookings
-//   today              the same revenue rule for appointments dated today
+//   today              the same rule for appointments dated today
 //   booking_hours      24 counts: paid bookings in the range by the hour
 //                      they were placed (created_at, stored in IST)
 getBookingsSummaryV2: async (data = {}) => {
@@ -4231,13 +4261,13 @@ getBookingsSummaryV2: async (data = {}) => {
         `
         SELECT
           COUNT(DISTINCT a.id) AS invoiced_bookings,
-          COALESCE(SUM(${INVOICE_ITEM_AMOUNT_SQL}), 0) AS revenue
+          COALESCE(SUM(${ITEM_GMV_SQL}), 0) AS revenue
         FROM appointments a
         INNER JOIN appointment_items ai ON ai.appointment_id = a.id
         LEFT JOIN StoreServices ss ON ai.service_id = ss.id
         LEFT JOIN Combo cb ON ai.combo_id = cb.id
         WHERE a.${column} >= :fromDate AND a.${column} < :toDateEnd
-          AND a.status NOT IN ('cancelled', 'refunded')
+          AND ${ACTIVE_BOOKING_SQL}
           AND (ss.id IS NOT NULL OR cb.id IS NOT NULL)
         `,
         {
@@ -9164,21 +9194,28 @@ verifypartnerdetails: async (data) => {
   // Every card takes { from, to } (YYYY-MM-DD, IST, inclusive) and also
   // returns the equal-length window just before it for the Compare toggle.
 
-  // Per-salon profitability for one window ({ from, end }). Same money as
-  // the monthly report: GMV = invoice value, GloUp revenue = platform fees
-  // paid on served bookings + subscription fees deducted from payouts, contribution =
-  // revenue - CAC (Gloup-funded discounts), margin = contribution / GMV.
+  // Per-salon profitability for one window ({ from, end }). GMV = money paid
+  // to the salon (ITEM_GMV_SQL, same as every other GMV), GloUp revenue = platform fees
+  // paid on served bookings + subscription fees deducted from payouts marked
+  // paid in the window (SUBSCRIPTION_COLLECTED_SQL, same as the dashboard). A
+  // salon with only a subscription collection in the window is listed too, so
+  // the page's revenue adds up to the dashboard's. contribution =
+  // revenue - CAC (important services: payout - payin), margin = contribution / GMV.
   getAnalyticsProfitRows: async (span) => {
     const rows = await adminDbController.connection.query(
       `
       SELECT base.store_id, s.id AS existing_store_id, s.name, s.logo, pa.area, pa.city,
-             b.active_bookings, b.platform_fee, g.gross, g.cac_spend, p.subscription_deducted
-      FROM (${MONTHLY_SALONS_SQL}) base
+             b.active_bookings, b.platform_fee, g.gmv, g.cac_spend, p.subscription_deducted
+      FROM (
+        ${MONTHLY_SALONS_SQL}
+        UNION
+        SELECT store_id FROM (${SUBSCRIPTION_COLLECTED_SQL}) sc
+      ) base
       LEFT JOIN Store s ON s.id = base.store_id
       LEFT JOIN PartnerAddress pa ON pa.id = s.address_id
       LEFT JOIN (${MONTHLY_BOOKINGS_SQL}) b ON b.store_id = base.store_id
       LEFT JOIN (${MONTHLY_ITEMS_SQL}) g ON g.store_id = base.store_id
-      LEFT JOIN (${MONTHLY_PAYOUTS_SQL}) p ON p.store_id = base.store_id
+      LEFT JOIN (${SUBSCRIPTION_COLLECTED_SQL}) p ON p.store_id = base.store_id
       `,
       {
         replacements: { fromDate: span.from, toEnd: span.end },
@@ -9189,7 +9226,7 @@ verifypartnerdetails: async (data) => {
     const money = (v) => Number(num(v).toFixed(2));
     return rows.map((r) => {
       const bookings = num(r.active_bookings);
-      const gmv = money(r.gross);
+      const gmv = money(r.gmv);
       const feeRevenue = money(r.platform_fee);
       const subscription = money(r.subscription_deducted);
       const revenue = money(feeRevenue + subscription);
