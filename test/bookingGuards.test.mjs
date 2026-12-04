@@ -89,6 +89,16 @@ test("one-use coupon: 10 simultaneous orders by the same user create exactly one
   assert.equal(results.filter((r) => r.reason instanceof guards.CouponLimitError).length, 9);
 });
 
+test("one-use coupon with slots: the same user ordering on 10 different slots at once gets exactly one", async () => {
+  const u = await mkUser();
+  const slots = await Promise.all(Array.from({ length: 10 }, mkSlot));
+  const results = await Promise.allSettled(
+    slots.map((s, i) => book(s, u.id, { is_discounted: true, discount_id: 5, razorpay_id: `s${i}` }, { couponId: 5, usageLimit: 1 }))
+  );
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal(results.filter((r) => r.reason instanceof guards.CouponLimitError).length, 9);
+});
+
 test("coupon: a redeemed use and a live pending order both count against the limit", async () => {
   const u = await mkUser();
   await Models.UsedCoupons.create({ coupon_id: 5, user_id: u.id });

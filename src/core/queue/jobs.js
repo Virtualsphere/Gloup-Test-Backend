@@ -50,10 +50,21 @@ export const handlers = {
     },
 };
 
+const ENQUEUE_TIMEOUT_MS = () => Number(process.env.QUEUE_ENQUEUE_TIMEOUT_MS) || 2000;
+
+// Backstop: never let a stuck Redis hold the caller (a booking confirmation) open.
+const withTimeout = (promise, ms, what) => {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms}ms`)), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+};
+
 const queues = new Map();
 const getQueue = (name) => {
     if (!queues.has(name)) {
-        const connection = createBullConnection();
+        const connection = createBullConnection({ producer: true });
         // A Redis error must not crash the API: the enqueue fails and dispatch() falls back inline.
         connection.on("error", (error) => console.error(`[queue] redis error (${name}):`, error?.message || error));
         queues.set(name, { queue: new Queue(name, { connection, defaultJobOptions: JOB_OPTIONS }), connection });
@@ -76,7 +87,7 @@ export async function dispatch(name, data, { jobId, deps = {} } = {}) {
     if (queueMode() === "queue") {
         try {
             const queue = deps.queue || getQueue(ROUTING[name] || QUEUE_DEFAULT);
-            await queue.add(name, data, jobId ? { jobId } : undefined);
+            await withTimeout(queue.add(name, data, jobId ? { jobId } : undefined), ENQUEUE_TIMEOUT_MS(), `enqueue ${name}`);
             return { mode: "queue" };
         } catch (error) {
             console.error(`[queue] could not enqueue ${name}, running inline:`, error?.message || error);
@@ -102,8 +113,9 @@ export const enqueuePartnerInvoice = ({ partner_id, date }, deps) =>
 export async function closeQueues() {
     await Promise.all(
         [...queues.values()].map(async ({ queue, connection }) => {
-            await queue.close();
-            await connection.quit().catch(() => {});
+            // A dead Redis would make a graceful close wait forever: bound it, then hang up.
+            await withTimeout(queue.close(), 2000, "queue close").catch(() => {});
+            connection.disconnect();
         })
     );
     queues.clear();

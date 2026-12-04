@@ -1,4 +1,4 @@
-import { Sequelize } from "sequelize";
+import { Sequelize, Transaction } from "sequelize";
 import { connection } from "../database/connection.js";
 import { SLOT_OCCUPANCY_SQL, PENDING_HOLD_MINUTES } from "./slotOccupancy.js";
 
@@ -57,7 +57,10 @@ export async function withBookingReservation(
     { userId, storeId, slotId, date, capacity = 1, couponId = null, usageLimit = 0 },
     insert
 ) {
-    const transaction = await connection.transaction();
+    // READ COMMITTED: under MySQL's default REPEATABLE READ the first plain SELECT (the slot
+    // count) pins a snapshot, so the coupon counts read after waiting on the user lock would
+    // miss orders another transaction committed meanwhile. Every read here must see the latest.
+    const transaction = await connection.transaction({ isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED });
     try {
         if (slotId) {
             const slot = await q("SELECT `id` FROM `Slots` WHERE `id` = :id FOR UPDATE", { id: slotId }, transaction);

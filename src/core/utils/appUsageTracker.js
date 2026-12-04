@@ -161,16 +161,19 @@ const heartbeatWriteIntervalSeconds = () => {
  * True when this ping should be written to MySQL. Atomic across instances
  * (SET NX EX). Fails open: with Redis down every ping is written, as before.
  */
-async function claimHeartbeatWrite(userId) {
+async function claimHeartbeatWrite(userId, scope = "db") {
   const interval = heartbeatWriteIntervalSeconds();
   if (interval === 0 || !redisClient?.isOpen) return true;
   try {
-    const res = await redisClient.set(`hb:db:${userId}`, "1", { NX: true, EX: interval });
+    const res = await redisClient.set(`hb:${scope}:${userId}`, "1", { NX: true, EX: interval });
     return res === "OK";
   } catch {
     return true;
   }
 }
+
+/** Same gate for the UserSession.updated_at touch (own key, so the two writes don't starve each other). */
+export const claimUserSessionTouch = (userId) => claimHeartbeatWrite(userId, "us");
 
 export async function recordAppHeartbeat({ userId, online, platform, appVersion = null }) {
   if (!userId) return;
@@ -185,7 +188,7 @@ export async function recordAppHeartbeat({ userId, online, platform, appVersion 
       // Closing a session is always written, and re-arms the gate so the next
       // foreground ping starts a fresh session row immediately.
       await Models.UserAppSessions.update({ last_seen_at: now, ended_at: now }, { where: open });
-      if (redisClient?.isOpen) await redisClient.del(`hb:db:${userId}`).catch(() => {});
+      if (redisClient?.isOpen) await redisClient.del([`hb:db:${userId}`, `hb:us:${userId}`]).catch(() => {});
       return;
     }
     if (!(await claimHeartbeatWrite(userId))) return;

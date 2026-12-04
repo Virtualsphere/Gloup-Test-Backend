@@ -2684,6 +2684,27 @@ WHERE S.status = 'active'
           POINT(:longitude, :latitude)
       ) <= :radiusInMeters
 
+      -- 3️⃣ One row per salon: a salon with several active addresses is listed once, at its
+      --    nearest address (ties broken by the lowest address id).
+      AND NOT EXISTS (
+          SELECT 1 FROM PartnerAddress PA2
+          WHERE PA2.store_id = PA.store_id
+            AND PA2.status = 'active'
+            AND PA2.id <> PA.id
+            AND PA2.latitude BETWEEN :minLat AND :maxLat
+            AND PA2.longitude BETWEEN :minLng AND :maxLng
+            AND ST_Distance_Sphere(PA2.location, POINT(:longitude, :latitude)) <= :radiusInMeters
+            AND (
+                ST_Distance_Sphere(PA2.location, POINT(:longitude, :latitude))
+                    < ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude))
+                OR (
+                    ST_Distance_Sphere(PA2.location, POINT(:longitude, :latitude))
+                        = ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude))
+                    AND PA2.id < PA.id
+                )
+            )
+      )
+
   ORDER BY ${orderSql}
 
   LIMIT :limit OFFSET :offset
@@ -2711,8 +2732,6 @@ WHERE S.status = 'active'
   AND S.completion_status = 'completed'
   ${genderCondition}
   ${filterSql}
-  AND PA.latitude BETWEEN :minLat AND :maxLat
-  AND PA.longitude BETWEEN :minLng AND :maxLng
   AND PA.latitude BETWEEN :minLat AND :maxLat
   AND PA.longitude BETWEEN :minLng AND :maxLng
   AND ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude)) <= :radiusInMeters
