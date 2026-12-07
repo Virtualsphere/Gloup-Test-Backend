@@ -185,7 +185,7 @@ Adminappmiddleware.app = {
             // Client's "go live" cutoff — revenue/sales-count/partner-count/
             // etc. only count activity on/after this date (null = all-time).
             // NOT applied to gettotalusers/getfirstbookingusers/
-            // getCustomerFunnel/getCustomerSegments, which reflect lifetime
+            // getCustomerFunnel, which reflect lifetime
             // user status and have no signup date to filter on.
             const dashboardSettings = await adminDbController.app.getDashboardSettings();
             const dataStartDate = dashboardSettings?.dashboard_data_start_date || null;
@@ -219,7 +219,6 @@ Adminappmiddleware.app = {
             const customerFunnel = await adminDbController.app.getCustomerFunnel(body);
             const avgDaysBetweenVisits = await adminDbController.app.getAvgDaysBetweenVisits({ ...body, dataStartDate });
             const avgClv = await adminDbController.app.getCustomerLifetimeValue({ ...body, dataStartDate });
-            const customerSegments = await adminDbController.app.getCustomerSegments(body);
             const repeatBookingRateByMonth = await adminDbController.app.getRepeatBookingRateByMonth({ ...body, dataStartDate });
             const dashboardTrends = await adminDbController.app.getDashboardTrends({ ...body, dataStartDate });
 
@@ -259,7 +258,10 @@ Adminappmiddleware.app = {
                 total_sales_count: totalsalescount,
                 totalgendersales: getgendersales,
                 active_bookings_today: activebookingstoday,
-                cancelled_refunded_orders: cancelledrefundedorders,
+                // Paid-and-cancelled + refunded bookings; failed checkouts are not counted.
+                cancelled_refunded_orders: cancelledrefundedorders.total,
+                cancelled_orders: cancelledrefundedorders.cancelled,
+                refunded_orders: cancelledrefundedorders.refunded,
                 top_salon: topsalloons?.[0] || null,
                 customer_funnel: {
                     stages: customerFunnel.stages,
@@ -268,7 +270,6 @@ Adminappmiddleware.app = {
                     avg_order_value: avearageordervalue,
                     avg_clv: avgClv,
                 },
-                customer_segments: customerSegments,
                 repeat_booking_rate_by_month: repeatBookingRateByMonth,
                 dashboard_trends: dashboardTrends,
                 dashboard_data_start_date: dataStartDate,
