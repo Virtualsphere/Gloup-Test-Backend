@@ -1551,6 +1551,69 @@ export const updaterefundBooking = async(req, res) => {
         });
 }
 
+// Refund to the customer's Gloup wallet: body { id }.
+export const walletRefundBooking = async(req, res) => {
+    Adminappmiddleware.app.walletRefundBooking(req)
+        .then((data) => {
+            const response = ApplicationResult.forCreated();
+            var statuscode = 0;
+            ApplicationResponse.success(
+                response,
+                null,
+                (response) => (statuscode = response.status)
+            );
+            res.json({ status: statuscode, data: data });
+        }
+        )
+        .catch((error) => {
+            ApplicationResponse.error(error, null, (response) => {
+                res.status(response.status).json(response);
+            });
+        });
+}
+
+// Ask Razorpay about a refund still in progress: body { id }.
+export const checkRefundStatus = async(req, res) => {
+    Adminappmiddleware.app.checkRefundStatus(req)
+        .then((data) => {
+            const response = ApplicationResult.forCreated();
+            var statuscode = 0;
+            ApplicationResponse.success(
+                response,
+                null,
+                (response) => (statuscode = response.status)
+            );
+            res.json({ status: statuscode, data: data });
+        }
+        )
+        .catch((error) => {
+            ApplicationResponse.error(error, null, (response) => {
+                res.status(response.status).json(response);
+            });
+        });
+}
+
+// Instant or normal (5-7 days) Razorpay refund: body { id, speed: "instant" | "normal" }.
+export const razorpayRefundBooking = async(req, res) => {
+    Adminappmiddleware.app.razorpayRefundBooking(req)
+        .then((data) => {
+            const response = ApplicationResult.forCreated();
+            var statuscode = 0;
+            ApplicationResponse.success(
+                response,
+                null,
+                (response) => (statuscode = response.status)
+            );
+            res.json({ status: statuscode, data: data });
+        }
+        )
+        .catch((error) => {
+            ApplicationResponse.error(error, null, (response) => {
+                res.status(response.status).json(response);
+            });
+        });
+}
+
 export const addcoupons = async(req, res) => {
     Adminappmiddleware.app.addcoupons(req)
         .then((data) => {

@@ -353,6 +353,31 @@ const INVOICE_DAY_STATUS_SQL = `
     ELSE 'due'
   END`;
 
+// What the customer paid through Razorpay on appointment `a`, to the paisa:
+// discounted_amount (after the coupon) + GST + platform fee. a.amount is that
+// charge rounded to the rupee, so it decides which total is right: bookings
+// from before the fee was charged are stored with platform_fee 3 but didn't pay
+// it, and old rows hold GST in rupees instead of a percent (amount is used).
+const RAZORPAY_NET_SQL =
+  "(COALESCE(a.discounted_amount, 0) + ROUND(COALESCE(a.discounted_amount, 0) * COALESCE(a.gst, 0) / 100, 2))";
+const RAZORPAY_PAID_SQL = `
+  CASE
+    WHEN a.amount IS NULL OR ABS(${RAZORPAY_NET_SQL} + COALESCE(a.platform_fee, 0) - a.amount) < 1
+      THEN ${RAZORPAY_NET_SQL} + COALESCE(a.platform_fee, 0)
+    WHEN ABS(${RAZORPAY_NET_SQL} - a.amount) < 1 THEN ${RAZORPAY_NET_SQL}
+    ELSE a.amount
+  END`;
+// Money received through Razorpay per visit day. Paid bookings only, including
+// cancelled ones until they are refunded; wallet-paid bookings have no payment_id.
+const RAZORPAY_RECEIVED_DAYS_SQL = `
+  SELECT DATE(a.booking_date) AS visit_date, SUM(${RAZORPAY_PAID_SQL}) AS received
+  FROM appointments a
+  WHERE a.booking_date >= :daysFrom AND a.booking_date < :daysEnd
+    AND a.payment_status IN ${PAID_PAYMENT_SQL}
+    AND a.status <> 'refunded'
+    AND a.payment_id IS NOT NULL AND a.payment_id <> ''
+  GROUP BY DATE(a.booking_date)`;
+
 // ── Monthly report V2 (MonthlyReportV2 page) ──
 const REPORT_MONTH_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
 const MONTHLY_REPORT_MAX_LIMIT = 10000;
@@ -1958,8 +1983,8 @@ adminDbController.app = {
   //   total_users / total_partners / active_subscriptions
   //                   running totals as of the end of the range
   //
-  // Appointment/store metrics honour dashboard_data_start_date; user and
-  // subscription metrics don't (same policy as getDashboard).
+  // Booking metrics honour dashboard_data_start_date; partner, user and
+  // subscription counts don't (same policy as getDashboard).
   getDashboardV2Metrics: async (data = {}) => {
     try {
       const { dashboard_data_start_date: cutoff } =
@@ -2025,13 +2050,12 @@ adminDbController.app = {
             SELECT r.k,
               (SELECT COUNT(*) FROM Store s
                 WHERE s.status = 'active' AND s.completion_status = 'completed'
-                  AND (:cutoff IS NULL OR s.createdAt >= :cutoff)
                   AND s.createdAt < r.e) AS total_partners,
               (SELECT COUNT(*) FROM Store s
                 WHERE s.status = 'active' AND s.completion_status = 'completed'
-                  AND s.createdAt >= r.f AND s.createdAt < r.e) AS new_partners
+                  AND s.createdAt >= r.fr AND s.createdAt < r.e) AS new_partners
             FROM (${rangesSql}) r
-          `, { cutoff: cutoff || null }),
+          `),
           // A subscription counts as active on day d if it had started by
           // then and either is still active or was deactivated after d.
           // Rows deactivated before deactivated_at existed have no date and
@@ -2078,8 +2102,8 @@ adminDbController.app = {
         const p = partners.get(r.key) || {};
         const s = subscriptions.get(r.key) || {};
         const sc = collected.get(r.key) || {};
-        // Appointment/store metrics for a range wholly before go-live are
-        // unknown, not zero.
+        // Booking metrics for a range wholly before go-live are unknown, not
+        // zero. Partner, user and subscription counts are always shown.
         const gated = (v) => (r.beforeDataStart ? null : v);
         const cacBookings = num(c.cac_bookings);
         const feeRevenue = money(b.platform_fee_revenue);
@@ -2100,8 +2124,8 @@ adminDbController.app = {
           cac_per_booking: gated(cacBookings ? money(num(c.cac_spend) / cacBookings) : null),
           checkout_dropoffs: gated(num(d.checkout_dropoffs)),
           checkout_dropoff_users: gated(num(d.checkout_dropoff_users)),
-          total_partners: gated(num(p.total_partners)),
-          new_partners: gated(num(p.new_partners)),
+          total_partners: num(p.total_partners),
+          new_partners: num(p.new_partners),
           total_users: num(u.total_users),
           new_users: num(u.new_users),
           active_subscriptions: num(s.active_subscriptions),
@@ -2455,13 +2479,14 @@ adminDbController.app = {
       throw Error.SomethingWentWrong("Failed to fetch total sales count");
     }
   },
-  gettotalpartner: async ({ dataStartDate } = {}) => {
+  // Every active, fully onboarded salon, whenever it joined: the go-live
+  // cutoff only limits booking figures (client rule, Dec 2026).
+  gettotalpartner: async () => {
     try {
       return await adminDbController.Models.Store.count({
         where: {
           status: "active",
           completion_status: "completed",
-          ...(dataStartDate ? { createdAt: { [Op.gte]: dataStartDate } } : {}),
         }
       });
     } catch (error) {
@@ -4119,6 +4144,9 @@ getBookingsListV2: async (data = {}) => {
           a.discounted_amount + ROUND(a.discounted_amount * a.gst / 100, 2) AS payable_amount,
           a.is_wallet,
           a.payment_id,
+          a.refund_status,
+          a.refund_speed,
+          a.refund_error,
           c.id AS user_id,
           TRIM(CONCAT_WS(' ', c.firstname, c.lastname)) AS user_name,
           c.phone AS user_phone,
@@ -4168,6 +4196,8 @@ getBookingsListV2: async (data = {}) => {
         payable_amount: Number(row.payable_amount) || 0,
         // Paid from the Gloup wallet: a refund is credited back there.
         wallet_paid: isWalletPaid(row),
+        // Paid through Razorpay: can be refunded instantly or normally from the panel.
+        razorpay_paid: Boolean(row.payment_id) && !isWalletPaid(row),
         services: split(row.services),
         service_categories: split(row.service_categories),
       })),
@@ -4355,6 +4385,11 @@ getBookingsDetailsById: async (data) => {
           a.refund_amount,
           a.refund_method,
           a.refund_reference,
+          a.refund_status,
+          a.refund_speed,
+          a.refund_error,
+          a.razorpay_refund_id,
+          a.refund_requested_at,
 
           ai.id AS appointment_item_id,
           ai.service_amount AS item_charged,
@@ -4405,6 +4440,14 @@ getBookingsDetailsById: async (data) => {
       refund_amount: rows[0].refund_amount === null ? null : Number(rows[0].refund_amount),
       refund_method: rows[0].refund_method,
       refund_reference: rows[0].refund_reference,
+      // Razorpay refund started from the panel (bookingRefundService.js):
+      // processing | processed | failed, instant | normal, Razorpay's reason.
+      razorpay_paid: Boolean(rows[0].payment_id) && !isWalletPaid(rows[0]),
+      refund_status: rows[0].refund_status,
+      refund_speed: rows[0].refund_speed,
+      refund_error: rows[0].refund_error,
+      razorpay_refund_id: rows[0].razorpay_refund_id,
+      refund_requested_at: rows[0].refund_requested_at,
       appointment_items: [],
     };
 
@@ -6421,9 +6464,18 @@ updateRefundBookingStatus: async ({ body, user }) => {
       );
     }
 
-    // No Razorpay call: card / UPI payments are refunded by hand on the
-    // Razorpay dashboard first (refund_reference = that refund's id, optional).
-    // Wallet-paid bookings go back to the customer's Gloup wallet here.
+    // 🔒 Rule 3: not while a Razorpay refund started from the panel is under
+    // way (bookingRefundService.js) - that would refund the customer twice.
+    if (booking.refund_status === "processing") {
+      throw Error.BadRequest(
+        "A Razorpay refund is already in progress for this booking"
+      );
+    }
+
+    // Manual fallback, no Razorpay call: card / UPI payments are refunded by
+    // hand on the Razorpay dashboard first (refund_reference = that refund's
+    // id, optional). Wallet-paid bookings go back to the customer's Gloup
+    // wallet here.
     const walletPaid = isWalletPaid(booking);
     const refundAmount = bookingPaidAmount(booking);
     const reference = String(body.refund_reference || "").trim().slice(0, 100) || null;
@@ -6440,11 +6492,23 @@ updateRefundBookingStatus: async ({ body, user }) => {
           refund_amount: refundAmount,
           refund_method: walletPaid ? "wallet" : "manual",
           refund_reference: walletPaid ? null : reference,
+          refund_status: "processed",
+          refund_error: null,
+          // The caller sends "refund initiated" unless a failed Razorpay
+          // refund already did; either way it has been sent once.
+          refund_notice: booking.refund_notice || "initiated",
         },
-        { where: { id: body.id, status: ["cancelled", "completed"] }, transaction }
+        {
+          where: {
+            id: body.id,
+            status: ["cancelled", "completed"],
+            [Op.or]: [{ refund_status: null }, { refund_status: { [Op.ne]: "processing" } }],
+          },
+          transaction,
+        }
       );
       if (updated === 0) {
-        throw Error.BadRequest("Booking is already refunded");
+        throw Error.BadRequest("Booking is already refunded or a Razorpay refund is in progress");
       }
 
       if (walletPaid && booking.user_id) {
@@ -8637,8 +8701,9 @@ verifypartnerdetails: async (data) => {
 
   // KPIs and panels for the invoices & payouts page.
   //   ranges[]  per named range of invoice days: invoices, bookings, gross
-  //             (what customers paid), paid / pending / overdue counts and
-  //             amounts. Unpaid days before the tracking start are counted
+  //             (invoice value), razorpay_received (what customers paid through
+  //             Razorpay, minus refunded bookings), paid / pending / overdue
+  //             counts and amounts. Unpaid days before the tracking start are counted
   //             as invoices but never as pending or overdue.
   //   totals    all tracked unpaid money right now, by status and by payout
   //             frequency (with the estimated net after subscriptions), and
@@ -8650,8 +8715,12 @@ verifypartnerdetails: async (data) => {
       const start = await adminDbController.app.getPayoutTrackingStart();
       const spanFrom = [start, ...resolved.map((r) => r.from)].sort()[0];
 
-      const [dayRows, allTime, frequencyRows] = await Promise.all([
+      const [dayRows, receivedRows, allTime, frequencyRows] = await Promise.all([
         adminDbController.connection.query(invoiceDayRowsSql(), {
+          replacements: { daysFrom: spanFrom, daysEnd: addDays(today, 1) },
+          type: Sequelize.QueryTypes.SELECT,
+        }),
+        adminDbController.connection.query(RAZORPAY_RECEIVED_DAYS_SQL, {
           replacements: { daysFrom: spanFrom, daysEnd: addDays(today, 1) },
           type: Sequelize.QueryTypes.SELECT,
         }),
@@ -8696,6 +8765,8 @@ verifypartnerdetails: async (data) => {
         };
       });
 
+      const received = receivedRows.map((row) => ({ date: dayString(row.visit_date), amount: Number(row.received) || 0 }));
+
       const ranges = {};
       for (const r of resolved) {
         const inRange = days.filter((d) => d.invoice_date >= r.from && d.invoice_date <= r.to);
@@ -8707,6 +8778,7 @@ verifypartnerdetails: async (data) => {
           partners: new Set(inRange.map((d) => d.store_id)).size,
           bookings: inRange.reduce((acc, d) => acc + d.bookings, 0),
           gross: sum(inRange, "gross"),
+          razorpay_received: sum(received.filter((d) => d.date >= r.from && d.date <= r.to), "amount"),
           paid_invoices: by("paid").length,
           paid_amount: sum(by("paid"), "payout_amount"),
           pending_invoices: pending.length,

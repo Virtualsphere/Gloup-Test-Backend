@@ -3,6 +3,11 @@ import { partnerDbController } from "../../core/database/Controller/partnerDbCon
 import { finalizeBookingPayment } from "../../core/services/bookingPaymentService.js";
 import { creditTopUpFromCapturedPayment } from "../../core/services/walletTopupService.js";
 import { processWebhook } from "../../core/services/webhookProcessor.js";
+import {
+    applyRefundFailed,
+    applyRefundProcessed,
+    applyRefundSpeedChanged,
+} from "../../core/services/bookingRefundService.js";
 import dotenv from "dotenv";
 dotenv.config();
 
@@ -125,9 +130,24 @@ async function syncSubscriptionStatus(payload) {
     );
 }
 
+/**
+ * Refunds started from the admin panel (core/services/bookingRefundService.js). Each is idempotent:
+ * a booking that is already refunded is left alone and the customer's WhatsApp is sent once.
+ * Refunds made elsewhere (e.g. by hand on the Razorpay dashboard) aren't linked to a booking and are ignored.
+ */
+const refundOf = (payload) => payload.payload?.refund?.entity;
+const onRefund = (apply) => async (payload) => {
+    const refund = refundOf(payload);
+    if (!refund?.id) return;
+    await apply(refund);
+};
+
 export const handlers = {
     "payment.captured": handlePaymentCaptured,
     "payment.failed": handlePaymentFailed,
+    "refund.processed": onRefund(applyRefundProcessed),
+    "refund.failed": onRefund(applyRefundFailed),
+    "refund.speed_changed": onRefund(applyRefundSpeedChanged),
     "subscription.authenticated": syncSubscriptionStatus,
     "subscription.activated": syncSubscriptionStatus,
     "subscription.charged": handleSubscriptionCharged,

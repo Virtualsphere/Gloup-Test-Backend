@@ -1701,6 +1701,9 @@ userappmiddleware.user = {
                 userId: user.id,
             });
 
+            if (outcome.result === "already_refunded") {
+                throw badRequest("This booking has already been refunded");
+            }
             if (outcome.result === "late_unavailable") {
                 throw badRequest(
                     "Your payment was received after the slot hold expired and the slot is no longer available. Our team will refund you."
@@ -1927,12 +1930,15 @@ userappmiddleware.user = {
             }
 
             // Same finalisation as the webhook and /v2/paymentsuccess.
-            await finalizeBookingPayment({
+            const outcome = await finalizeBookingPayment({
                 razorpayOrderId: razorpay_order_id,
                 razorpayPaymentId: razorpay_payment_id,
                 razorpaySignature: razorpay_signature,
                 userId: user.id,
             });
+            if (outcome.result === "already_refunded") {
+                throw badRequest("This booking has already been refunded");
+            }
 
             return "payment sucssessfull"
         } catch (error) {

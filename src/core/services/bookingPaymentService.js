@@ -29,7 +29,7 @@ const affected = (r) => (Array.isArray(r) ? Number(r[1] ?? r[0] ?? 0) : Number(r
  * @param {string} [p.razorpaySignature]
  * @param {number|string} [p.userId]  when set, the order must belong to this user
  * @param {object} [deps]             injectable for tests
- * @returns {Promise<{result: "paid"|"already_paid"|"not_found"|"late_unavailable", appointment?: object}>}
+ * @returns {Promise<{result: "paid"|"already_paid"|"already_refunded"|"not_found"|"late_unavailable", appointment?: object}>}
  */
 export async function finalizeBookingPayment(
     { razorpayOrderId, razorpayPaymentId = null, razorpaySignature = null, userId = null },
@@ -56,6 +56,11 @@ export async function finalizeBookingPayment(
             await t.rollback();
             return { result: "already_paid", appointment };
         }
+        // A replayed confirmation must not turn a refunded booking back into a paid one.
+        if (appointment.payment_status === "refunded" || appointment.status === "refunded") {
+            await t.rollback();
+            return { result: "already_refunded", appointment };
+        }
 
         // A payment can land after the 5 minute hold expired (the expiry job
         // cancelled the row and released the slot). Re-book only if the slot is
@@ -79,7 +84,7 @@ export async function finalizeBookingPayment(
             await q(
                 `UPDATE appointments
                  SET payment_status = 'success', status = :status, payment_id = :pid, razorpay_signature = :sig, updated_at = NOW()
-                 WHERE id = :id AND payment_status NOT IN ('success','sucssess')`,
+                 WHERE id = :id AND payment_status NOT IN ('success','sucssess','refunded')`,
                 { status: finalStatus, pid: razorpayPaymentId || null, sig: razorpaySignature || null, id: appointment.id },
                 t,
                 Sequelize.QueryTypes.UPDATE

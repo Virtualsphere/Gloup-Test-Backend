@@ -283,6 +283,56 @@ async function sendUserRefundWhatsApp(data, refundAmount) {
 }
 
 /**
+ * Sends the "refund credited" WhatsApp message (instant Razorpay refund) to the customer.
+ * Same variables as gloup_booking_refund plus refund_reference (the bank reference).
+ */
+async function sendUserRefundCreditedWhatsApp(data, refundAmount, refundReference) {
+  const customerName = [data.user_firstname, data.user_lastname].filter(Boolean).join(" ") || "Customer";
+
+  return sendWhatsAppTemplate({
+    templateName: "gloup_refund_credited",
+    languageCode: "en",
+    namespace: "7e6a90a7_e658_4047_acdf_4f945d9a45f4",
+    to: data.user_phone,
+    components: {
+      body_customer_name: textComponent("customer_name", customerName),
+      body_booking_id: textComponent("booking_id", data.id),
+      body_salon_name: textComponent("salon_name", data.salon_name),
+      body_booking_date: textComponent("booking_date", data.booking_date_fmt),
+      body_booking_time: textComponent("booking_time", data.booking_time_fmt),
+      body_service_details_name: textComponent("service_details_name", data.service_names),
+      body_refund_amount: textComponent("refund_amount", refundAmount),
+      body_refund_reference: textComponent("refund_reference", refundReference),
+    },
+  });
+}
+
+/**
+ * Sends the "refund added to wallet" WhatsApp message to the customer.
+ * Same variables as gloup_booking_refund plus wallet_balance (the balance after the refund).
+ */
+async function sendUserRefundWalletWhatsApp(data, refundAmount, walletBalance) {
+  const customerName = [data.user_firstname, data.user_lastname].filter(Boolean).join(" ") || "Customer";
+
+  return sendWhatsAppTemplate({
+    templateName: "gloup_refund_wallet",
+    languageCode: "en",
+    namespace: "7e6a90a7_e658_4047_acdf_4f945d9a45f4",
+    to: data.user_phone,
+    components: {
+      body_customer_name: textComponent("customer_name", customerName),
+      body_booking_id: textComponent("booking_id", data.id),
+      body_salon_name: textComponent("salon_name", data.salon_name),
+      body_booking_date: textComponent("booking_date", data.booking_date_fmt),
+      body_booking_time: textComponent("booking_time", data.booking_time_fmt),
+      body_service_details_name: textComponent("service_details_name", data.service_names),
+      body_refund_amount: textComponent("refund_amount", refundAmount),
+      body_wallet_balance: textComponent("wallet_balance", walletBalance),
+    },
+  });
+}
+
+/**
  * Fetches booking data and sends the "booking cancelled" WhatsApp message to the customer.
  * Call after a booking is cancelled (admin, partner, store holiday) or a refund is rejected.
  * Returns true only when MSG91 accepted the message, so callers that retry
@@ -305,20 +355,66 @@ export async function sendBookingCancelledWhatsApp(appointmentId) {
 }
 
 /**
- * Fetches booking data and sends the "refund initiated" WhatsApp message to the customer.
- * Call after an admin approves/processes a refund on an appointment.
+ * Fetches booking data and sends the "refund initiated" WhatsApp message to the customer
+ * (gloup_booking_refund: "credited within 5-7 business days").
+ * Call after an admin starts a normal refund, marks a booking refunded, or an instant
+ * refund falls back to normal. Returns true only when MSG91 accepted the message.
  */
 export async function sendBookingRefundWhatsApp(appointmentId, refundAmount) {
   try {
     const data = await getBookingWhatsAppPayload(appointmentId);
     if (!data) {
       console.warn(`[WhatsApp] No booking data found for appointment ${appointmentId}, skipping`);
-      return;
+      return false;
     }
-    await sendUserRefundWhatsApp(data, refundAmount);
+    const result = await sendUserRefundWhatsApp(data, refundAmount);
+    return result !== null && result !== undefined;
   } catch (error) {
     console.error("[WhatsApp] sendBookingRefundWhatsApp error:", error);
     // Swallow — never let WhatsApp failures break the refund flow
+    return false;
+  }
+}
+
+/**
+ * Fetches booking data and sends the "refund credited" WhatsApp message to the customer
+ * (gloup_refund_credited). Call once Razorpay confirms an instant refund was processed.
+ * Returns true only when MSG91 accepted the message.
+ */
+export async function sendBookingRefundCreditedWhatsApp(appointmentId, refundAmount, refundReference) {
+  try {
+    const data = await getBookingWhatsAppPayload(appointmentId);
+    if (!data) {
+      console.warn(`[WhatsApp] No booking data found for appointment ${appointmentId}, skipping`);
+      return false;
+    }
+    const result = await sendUserRefundCreditedWhatsApp(data, refundAmount, refundReference);
+    return result !== null && result !== undefined;
+  } catch (error) {
+    console.error("[WhatsApp] sendBookingRefundCreditedWhatsApp error:", error);
+    // Swallow — never let WhatsApp failures break the refund flow
+    return false;
+  }
+}
+
+/**
+ * Fetches booking data and sends the "refund added to wallet" WhatsApp message
+ * (gloup_refund_wallet) once a booking's refund is credited to the customer's
+ * Gloup wallet. Returns true only when MSG91 accepted the message.
+ */
+export async function sendBookingRefundWalletWhatsApp(appointmentId, refundAmount, walletBalance) {
+  try {
+    const data = await getBookingWhatsAppPayload(appointmentId);
+    if (!data) {
+      console.warn(`[WhatsApp] No booking data found for appointment ${appointmentId}, skipping`);
+      return false;
+    }
+    const result = await sendUserRefundWalletWhatsApp(data, refundAmount, walletBalance);
+    return result !== null && result !== undefined;
+  } catch (error) {
+    console.error("[WhatsApp] sendBookingRefundWalletWhatsApp error:", error);
+    // Swallow — never let WhatsApp failures break the refund flow
+    return false;
   }
 }
 

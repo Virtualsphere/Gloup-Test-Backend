@@ -43,7 +43,8 @@ import Razorpay from "razorpay";
 import { uploadToS3, S3upload } from "../../core/utils/s3/s3Upload.js";
 import { deriveStoreTypeFromServiceNames } from "../../core/utils/storeGenderFilter.js";
 import redisClient from "../../core/database/redisClient.js";
-import { bookingPaidAmount } from "../../core/utils/refunds.js";
+import { isWalletPaid } from "../../core/utils/refunds.js";
+import { RefundError, checkRazorpayRefund, refundToWallet, startRazorpayRefund } from "../../core/services/bookingRefundService.js";
 
 dotenv.config();
 
@@ -277,9 +278,9 @@ Adminappmiddleware.app = {
         try {
             const year = new Date().getFullYear();
 
-            // Client's "go live" cutoff — revenue/sales-count/partner-count/
-            // etc. only count activity on/after this date (null = all-time).
-            // NOT applied to gettotalusers/getfirstbookingusers/
+            // Client's "go live" cutoff — revenue/sales-count/bookings/etc.
+            // only count activity on/after this date (null = all-time).
+            // NOT applied to gettotalusers/gettotalpartner/getfirstbookingusers/
             // getCustomerFunnel/getCustomerSegments, which reflect lifetime
             // user status and have no signup date to filter on.
             const dashboardSettings = await adminDbController.app.getDashboardSettings();
@@ -287,7 +288,7 @@ Adminappmiddleware.app = {
 
             const gettotalusers = await adminDbController.app.gettotalusers(body);
             const getfirstbookingusers = await adminDbController.app.getfirstbookingusers(body);
-            const gettotalpartner = await adminDbController.app.gettotalpartner({ ...body, dataStartDate });
+            const gettotalpartner = await adminDbController.app.gettotalpartner();
 
             const gettotalsales = await adminDbController.app.getotalsales({ ...body, dataStartDate });
 
@@ -1315,31 +1316,25 @@ Adminappmiddleware.app = {
 
 
             const getappoinment = await adminDbController.app.getappointmentbyid(getrequest.appointment_id);
-
-            const getuser = await adminDbController.app.getuserdetails(getappoinment.user_id);
+            if (!getappoinment) {
+                throw Error.NotFound("Booking");
+            }
 
             if (body.status === "approved") {
-                const deleterequest = await adminDbController.app.updaterefundrequest(body);
-
-
-                const paidAmount = bookingPaidAmount(getappoinment);
-
-                if (getappoinment.is_wallet === true) {
-                    const addwallet = await adminDbController.app.addwallet(getappoinment.user_id, paidAmount);
-
-                    await sendBookingRefundWhatsApp(getappoinment.id, paidAmount);
-
-                    return "Refunded amount to your wallet successfully";
+                // One refund path for the whole panel: the request is closed by the refund itself.
+                if (isWalletPaid(getappoinment)) {
+                    // Paid from the Gloup wallet: credited back, marked refunded, customer messaged.
+                    return await Adminappmiddleware.app.walletRefundBooking({
+                        body: { id: getappoinment.id },
+                        user,
+                    });
                 }
-                const response = await razorpay.payments.refund(getappoinment.payment_id, {
-                    speed: 'optimum',
-                    notes: { reason: 'refund on order' }
-                })
-                //console.log("🚀 ~ updaterefundrequests:async ~ response:", response)
-
-                await sendBookingRefundWhatsApp(getappoinment.id, paidAmount);
-
-                return "Refunded amount successfully";
+                // Paid through Razorpay: an instant refund, as approving did before, but now
+                // recorded on the booking and confirmed by Razorpay's webhook.
+                return await Adminappmiddleware.app.razorpayRefundBooking({
+                    body: { id: getappoinment.id, speed: "instant" },
+                    user,
+                });
             } else {
 
                 // updaterequest() sets cancel_notify_at 10 minutes out; the
@@ -1354,6 +1349,10 @@ Adminappmiddleware.app = {
 
         } catch (error) {
             //console.log("🚀 ~ updaterefundrequests:async ~ error:", error)
+            // keep the refund's own message (e.g. Razorpay's reason for refusing it)
+            if (error && error.type && error.code) {
+                throw error;
+            }
             throw Error.SomethingWentWrong("Failed to update refund request");
         }
     },
@@ -3146,7 +3145,8 @@ await Promise.all(
 
             const updateStatus = await adminDbController.app.updateRefundBookingStatus({ body, user });
             if (updateStatus) {
-                if (getappoinment) {
+                // Skip it if a Razorpay refund that failed already sent "refund initiated".
+                if (getappoinment && !getappoinment.refund_notice) {
                     await sendBookingRefundWhatsApp(getappoinment.id, updateStatus.refund_amount);
                 }
                 return updateStatus.refund_method === "wallet"
@@ -3162,6 +3162,57 @@ await Promise.all(
                 throw error;
             }
             throw Error.SomethingWentWrong("Failed to update booking refund status");
+        }
+    },
+    // Refund to the customer's Gloup wallet (credited at once); see bookingRefundService.js.
+    walletRefundBooking: async ({ body, user }) => {
+        try {
+            const { amount, walletBalance } = await refundToWallet({ bookingId: body?.id, adminId: user?.id || null });
+            return `₹${amount} added to the customer's wallet (balance ₹${walletBalance})`;
+        } catch (error) {
+            if (error instanceof RefundError) throw Error.BadRequest(error.message);
+            console.error("walletRefundBooking error:", error);
+            if (error && error.type && error.code) throw error;
+            throw Error.SomethingWentWrong("Failed to refund to the wallet");
+        }
+    },
+    // Ask Razorpay about a refund that is still "Refunding"; see bookingRefundService.js.
+    checkRefundStatus: async ({ body }) => {
+        try {
+            const { status, reason } = await checkRazorpayRefund({ bookingId: body?.id });
+            const message = {
+                processed: "Razorpay confirmed the refund - the booking is now Refunded",
+                pending: "Razorpay is still processing this refund",
+                failed: "Razorpay couldn't complete this refund - you can refund the booking again",
+                not_started: `${reason} - you can refund the booking again`,
+            }[status];
+            return { status, message };
+        } catch (error) {
+            if (error instanceof RefundError) throw Error.BadRequest(error.message);
+            console.error("checkRefundStatus error:", error);
+            if (error && error.type && error.code) throw error;
+            throw Error.SomethingWentWrong("Failed to check the refund");
+        }
+    },
+    // Instant or normal (5-7 days) refund through Razorpay; see bookingRefundService.js.
+    razorpayRefundBooking: async ({ body, user }) => {
+        const speed = String(body?.speed || "").toLowerCase();
+        try {
+            const result = await startRazorpayRefund({ bookingId: body?.id, speed, adminId: user?.id || null });
+            const amount = `₹${result.amount}`;
+            if (result.status === "processed") {
+                return result.speed === "instant"
+                    ? `${amount} refunded instantly to the customer`
+                    : `${amount} refund sent to the bank - the customer gets it in 5-7 business days`;
+            }
+            return speed === "instant"
+                ? `Instant refund of ${amount} started - waiting for Razorpay to confirm it`
+                : `Refund of ${amount} started - the customer gets it in 5-7 business days`;
+        } catch (error) {
+            if (error instanceof RefundError) throw Error.BadRequest(error.message);
+            console.error("razorpayRefundBooking error:", error);
+            if (error && error.type && error.code) throw error;
+            throw Error.SomethingWentWrong("Failed to start the refund");
         }
     },
     createDefaultTimeSlot: async ({ body, user }) => {

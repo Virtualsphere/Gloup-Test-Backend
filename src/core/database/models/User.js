@@ -746,6 +746,34 @@ appointments.init({
     type: DataTypes.STRING(100),
     allowNull: true
   },
+  // Razorpay refunds started from the admin panel (migration 20261207120000,
+  // bookingRefundService.js). refund_status: processing | processed | failed.
+  refund_status: {
+    type: DataTypes.STRING(20),
+    allowNull: true
+  },
+  // instant | normal
+  refund_speed: {
+    type: DataTypes.STRING(10),
+    allowNull: true
+  },
+  razorpay_refund_id: {
+    type: DataTypes.STRING(64),
+    allowNull: true
+  },
+  refund_error: {
+    type: DataTypes.STRING(255),
+    allowNull: true
+  },
+  refund_requested_at: {
+    type: DataTypes.DATE,
+    allowNull: true
+  },
+  // Refund WhatsApp already sent: initiated | credited.
+  refund_notice: {
+    type: DataTypes.STRING(20),
+    allowNull: true
+  },
 }, {
   sequelize: connection,
   modelName: 'Appointments',

@@ -153,6 +153,9 @@ import {
   downloadMonthlyInvoicePDF,
   downloadUsersExcel,
   updaterefundBooking,
+  razorpayRefundBooking,
+  walletRefundBooking,
+  checkRefundStatus,
   getservicecategorylist,
   updateservicecategoryimage,
   createdefaulttimeslot,
@@ -403,6 +406,9 @@ approutes.post("/getinvoicepartnersmonthly", verifyadmin, getInvoicePartnersMont
 approutes.post("/getmonthlyinvoicedetails", verifyadmin, getMonthlyInvoiceDetailsForPartner);
 approutes.post("/downloadmonthlyinvoicepdf/:partnerId", verifyadmin, downloadMonthlyInvoicePDF);
 approutes.post("/refundbookings", verifyadmin, updaterefundBooking);
+approutes.post("/razorpayrefund", verifyadmin, razorpayRefundBooking);
+approutes.post("/walletrefund", verifyadmin, walletRefundBooking);
+approutes.post("/checkrefundstatus", verifyadmin, checkRefundStatus);
 
 approutes.post("/getCancelledOrders", verifyadmin, getCancelledOrders);
 approutes.post("/getTopSaloon", verifyadmin, getTopPerformingSalon);

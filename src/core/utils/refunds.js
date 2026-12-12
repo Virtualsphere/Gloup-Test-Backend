@@ -1,11 +1,12 @@
 /**
  * Refund helpers shared by the customer cancel (initiaterefund), the partner
- * holiday auto-cancels, the admin cancel and the admin refund
- * (/refundbookings).
+ * holiday auto-cancels, the admin cancel and the admin refunds.
  *
- * Refunds are manual for now: the admin refunds card / UPI payments on the
- * Razorpay dashboard and then marks the booking refunded; bookings paid from
- * the Gloup wallet are credited back to the wallet.
+ * Card / UPI payments are refunded through Razorpay from the admin panel,
+ * instant or normal (/razorpayrefund, core/services/bookingRefundService.js).
+ * "Mark refunded" (/refundbookings) stays as the manual fallback for refunds
+ * done by hand on the Razorpay dashboard; bookings paid from the Gloup wallet
+ * are credited back to the wallet there.
  */
 
 import { Op } from "sequelize";
