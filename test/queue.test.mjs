@@ -82,6 +82,28 @@ test("if the queue is unreachable the job runs inline instead of being lost", as
   assert.equal(ran, 1);
 });
 
+test("real producer with Redis unreachable falls back inline quickly instead of hanging", async () => {
+  const saved = process.env.REDIS_URL;
+  process.env.REDIS_URL = "redis://127.0.0.1:1"; // nothing listens here
+  process.env.QUEUE_MODE = "queue";
+  process.env.QUEUE_ENQUEUE_TIMEOUT_MS = "1500";
+  await closeQueues(); // drop producers cached against the working Redis
+  let ran = 0;
+  const started = Date.now();
+  try {
+    const out = await dispatch("partner.invoice", { partner_id: 9, date: "2027-01-02" }, {
+      deps: { handlers: { "partner.invoice": async () => { ran += 1; } } },
+    });
+    assert.deepEqual(out, { mode: "inline", fallback: true });
+    assert.equal(ran, 1);
+    assert.ok(Date.now() - started < 4000, "dispatch must not hang on a dead Redis");
+  } finally {
+    process.env.REDIS_URL = saved;
+    delete process.env.QUEUE_ENQUEUE_TIMEOUT_MS;
+    await closeQueues();
+  }
+});
+
 test("job ids contain no ':' (BullMQ rejects them) and unknown jobs fail loudly", async () => {
   process.env.QUEUE_MODE = "queue";
   const ids = [];

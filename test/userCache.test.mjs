@@ -139,6 +139,15 @@ test("heartbeat: pings inside the write interval are not written; offline always
   delete process.env.HEARTBEAT_DB_WRITE_INTERVAL_SECONDS;
 });
 
+test("heartbeat: the UserSession touch is gated per interval too (own key)", async () => {
+  process.env.HEARTBEAT_DB_WRITE_INTERVAL_SECONDS = "60";
+  const { claimUserSessionTouch } = await import("../src/core/utils/appUsageTracker.js");
+  assert.equal(await claimUserSessionTouch(4242), true, "first ping writes");
+  assert.equal(await claimUserSessionTouch(4242), false, "second ping inside the interval does not");
+  assert.equal(await claimUserSessionTouch(4243), true, "another user is independent");
+  delete process.env.HEARTBEAT_DB_WRITE_INTERVAL_SECONDS;
+});
+
 test("heartbeat: interval 0 writes every ping (previous behaviour)", async () => {
   process.env.HEARTBEAT_DB_WRITE_INTERVAL_SECONDS = "0";
   const { recordAppHeartbeat } = await import("../src/core/utils/appUsageTracker.js");

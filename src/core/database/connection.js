@@ -9,9 +9,11 @@ const intEnv = (name, fallback) => {
 
 // Pool sizing. Keep `instances x DB_POOL_MAX` comfortably below the server's
 // max_connections (put ProxySQL / the provider's proxy in front when scaling out).
+const POOL_MAX = intEnv("DB_POOL_MAX", 50);
 const poolOptions = {
-    max: intEnv("DB_POOL_MAX", 50),
-    min: intEnv("DB_POOL_MIN", 10),
+    max: POOL_MAX,
+    // The pool refuses to start when min > max, so a small DB_POOL_MAX must pull min down with it.
+    min: Math.min(intEnv("DB_POOL_MIN", 10), POOL_MAX),
     acquire: intEnv("DB_POOL_ACQUIRE_MS", 30000),
     idle: intEnv("DB_POOL_IDLE_MS", 10000),
     evict: 1000,
@@ -69,7 +71,7 @@ export const readConnection = hasReadReplica
         pool: {
             ...poolOptions,
             max: intEnv("DB_READ_POOL_MAX", poolOptions.max),
-            min: intEnv("DB_READ_POOL_MIN", poolOptions.min)
+            min: Math.min(intEnv("DB_READ_POOL_MIN", poolOptions.min), intEnv("DB_READ_POOL_MAX", poolOptions.max))
         }
     })
     : connection;

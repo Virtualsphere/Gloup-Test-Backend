@@ -20,6 +20,14 @@ export function bullConnectionOptions() {
  * BullMQ 6 cannot load ioredis by itself under native ESM, so we hand it a constructed client.
  * Callers own the instance and must `quit()` it when they are done (workers/queues share none).
  */
-export function createBullConnection() {
-    return new IORedis(bullConnectionOptions());
+export function createBullConnection({ producer = false } = {}) {
+    if (!producer) return new IORedis(bullConnectionOptions());
+    // API-side producers must fail fast when Redis is down: with the defaults ioredis buffers
+    // commands and retries forever, so `queue.add()` would hang the request that enqueues.
+    return new IORedis({
+        ...bullConnectionOptions(),
+        maxRetriesPerRequest: 1,
+        enableOfflineQueue: false,
+        retryStrategy: (times) => Math.min(times * 500, 5000),
+    });
 }

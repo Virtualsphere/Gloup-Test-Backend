@@ -803,7 +803,7 @@ export const getnearbystoresv2 = async (req, res) => {
       user: req.user || null
     });
 
-    res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=30');
+    res.set('Cache-Control', 'private, no-store');
     return res.status(200).json({
       success: true,
       data
@@ -888,7 +888,7 @@ export const getAllSalons = async (req, res) => {
 
     // console.log(`Execution time: ${Date.now() - startTime}ms`);
 
-    res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=30');
+    res.set('Cache-Control', 'private, no-store');
     return res.status(200).json({
       success: true,
       pagination: result.pagination,
@@ -1023,7 +1023,7 @@ export const getTopSalons = async (req, res) => {
 
 
 
-    res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=30');
+    res.set('Cache-Control', 'private, no-store');
     return res.status(200).json({
       success: true,
       pagination: result.pagination,
@@ -1481,6 +1481,11 @@ export const deleteUserV2 = async (req, res) => {
   }
 };
 
+// The error helpers (Error.BadRequest, ...) carry a `type`, not an HTTP status. Refusals the
+// caller can fix (slot full, coupon used up) must not be reported as 500 server faults.
+const ERROR_TYPE_STATUS = { ClientException: 400, NotFoundException: 404, ConflictException: 409 };
+const statusOf = (error) => error?.status || ERROR_TYPE_STATUS[error?.type] || 500;
+
 export const createOrderV2 = async (req, res) => {
   try {
     // Optional header: a retry with the same key returns the original order, not a second one.
@@ -1494,7 +1499,7 @@ export const createOrderV2 = async (req, res) => {
       data
     });
   } catch (error) {
-    return res.status(error.status || 500).json({
+    return res.status(statusOf(error)).json({
       success: false,
       message: error.message || "Internal Server Error"
     });

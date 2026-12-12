@@ -25,6 +25,7 @@ import { resolveDiscountedAmount, getActiveCategoryDiscountsMap } from "../../co
 import {
     recordAppEvents,
     recordAppHeartbeat,
+    claimUserSessionTouch,
     recordAttribution,
     recordFeedback,
     recordUserEvent,
@@ -1501,7 +1502,7 @@ userappmiddleware.user = {
                     couponUsageLimit = Number(discount.usage_limit) || 0;
                     const usageCount = await userDbController.app.getCouponUsageCountv2(discount_id, user.id);
                     if (discount.usage_limit > 0 && usageCount >= discount.usage_limit) {
-                        throw Error.SomethingWentWrong("Coupon usage limit exceeded");
+                        throw Error.BadRequest("Coupon usage limit exceeded");
                     }
                     if (discount.discount_type === "percentage") {
                         couponDiscountApplied =
@@ -1620,7 +1621,7 @@ userappmiddleware.user = {
                     throw Error.BadRequest(error.message);
                 }
                 if (error instanceof CouponLimitError) {
-                    throw Error.SomethingWentWrong(error.message);
+                    throw Error.BadRequest(error.message);
                 }
                 throw error;
             });
@@ -2657,7 +2658,7 @@ userappmiddleware.user = {
     },
 
     getnearbystoresv2: async ({ body, user }) => {
-        const { lat, lng, gender, page, limit, sort, minRating, minPrice, maxPrice, hasOffers } = body;
+        const { lat, lng, gender, page, limit, sort, minRating, minPrice, maxPrice, hasOffers, maxDistance } = body;
 
         if (!lat || !lng) {
             throw Error.SomethingWentWrong("lat and lng are required");
@@ -2666,7 +2667,10 @@ userappmiddleware.user = {
         const parsedPage = page ? Math.max(1, Number(page)) : 1;
         // Capped like get-all-stores so a client can never ask for an unbounded page.
         const parsedLimit = limit ? Math.min(50, Math.max(1, Number(limit) || 10)) : 10;
-        const radius = 10;
+        // Search radius in km: the client's maxDistance filter when given, else the 10 km default.
+        // Capped so the bounding box (and the cache key space) stays bounded.
+        const requestedRadius = Number(maxDistance);
+        const radius = Number.isFinite(requestedRadius) && requestedRadius > 0 ? Math.min(requestedRadius, 100) : 10;
 
         // Gender filter logic:
         // male -> male + unisex salons
@@ -3433,10 +3437,14 @@ userappmiddleware.user = {
         try {
             if (!user?.id) throw Error.Unauthorized("User not authenticated");
             const isOnline = body?.online !== false;
-            await userDbController.Models.UserSession.update(
-                { updated_at: isOnline ? new Date() : new Date(0) },
-                { where: { user_id: user.id, status: "active" } }
-            );
+            // Going to the background is always written; a foreground ping touches the session
+            // row at most once per HEARTBEAT_DB_WRITE_INTERVAL_SECONDS (presence itself is in Redis).
+            if (!isOnline || (await claimUserSessionTouch(user.id))) {
+                await userDbController.Models.UserSession.update(
+                    { updated_at: isOnline ? new Date() : new Date(0) },
+                    { where: { user_id: user.id, status: "active" } }
+                );
+            }
             await recordAppHeartbeat({
                 userId: user.id,
                 online: isOnline,

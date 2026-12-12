@@ -28,3 +28,14 @@ test("GROUP_CONCAT of a long service list is not truncated", async () => {
   );
   assert.equal(Number(rows[0].len), 6 * 200 + 5);
 });
+
+test("a DB_POOL_MAX below the default DB_POOL_MIN still builds a valid pool", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const out = execFileSync(
+    process.execPath,
+    ["--env-file=test/.env.test", "--input-type=module", "-e",
+     "const m = await import('./src/core/database/connection.js'); await m.connection.query('SELECT 1'); console.log('pool-ok'); await m.closeConnections();"],
+    { env: { ...process.env, DB_POOL_MAX: "3" }, encoding: "utf8", timeout: 30000 }
+  );
+  assert.match(out, /pool-ok/);
+});

@@ -62,6 +62,30 @@ test("nearby: stores outside the radius are excluded and the count matches the p
   assert.equal(r.totalRecords, 1);
 });
 
+test("nearby: a salon with several active addresses is listed once (nearest) and counted once", async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  const multi = await mkStore("Multi Branch", 13.0827, 80.2707);
+  await connection.query(
+    "INSERT INTO PartnerAddress (store_id, status, latitude, longitude, location, addressLine1, city, area) VALUES (?, 'active', 13.09, 80.28, ST_GeomFromText('POINT(80.28 13.09)'), 'b', 'Chennai', 'T Nagar')",
+    { replacements: [multi.id] }
+  );
+  await mkStore("Single", 13.095, 80.29);
+  const r = await controller.app.getNearbyStoresv2(nearbyArgs(null));
+  assert.equal(r.rawData.filter((x) => x.name === "Multi Branch").length, 1);
+  assert.equal(r.rawData.find((x) => x.name === "Multi Branch").area, "Adyar"); // the nearer address
+  assert.equal(r.rawData.length, 2);
+  assert.equal(r.totalRecords, 2);
+});
+
+test("nearby: radius argument widens and narrows the result", async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  await mkStore("Close", 13.0827, 80.2707);
+  await mkStore("Twenty km", 13.2627, 80.2707); // ~20 km north
+  const names = async (radius) => (await controller.app.getNearbyStoresv2({ ...nearbyArgs(null), radius })).rawData.map((x) => x.name);
+  assert.deepEqual(await names(10), ["Close"]);
+  assert.deepEqual((await names(30)).sort(), ["Close", "Twenty km"]);
+});
+
 test("all-salons: favourites are per user, search is never cached, maxDistance filters", async (t) => {
   if (skipReason) return t.skip(skipReason);
   const one = await mkStore("Near One", 13.0827, 80.2707);
