@@ -2393,16 +2393,25 @@ adminDbController.app = {
       throw Error.SomethingWentWrong("Failed to fetch active bookings");
     }
   },
+  // Paid bookings that were cancelled, and refunded bookings. Checkouts whose
+  // payment never went through (status 'cancelled', payment_status 'failed')
+  // are not orders, so they are left out.
   getcancelledrefundedorders: async ({ dataStartDate } = {}) => {
     try {
-      return await adminDbController.Models.appointments.count({
-        where: {
-          status: {
-            [Op.in]: ["cancelled", "refunded"]
-          },
-          ...(dataStartDate ? { booking_date: { [Op.gte]: dataStartDate } } : {}),
-        }
-      });
+      const [row] = await adminDbController.connection.query(
+        `
+        SELECT
+          COALESCE(SUM(status = 'cancelled' AND payment_status IN ${PAID_PAYMENT_SQL}), 0) AS cancelled,
+          COALESCE(SUM(status = 'refunded'), 0) AS refunded
+        FROM appointments
+        WHERE status IN ('cancelled', 'refunded')
+          AND (:dataStartDate IS NULL OR booking_date >= :dataStartDate)
+        `,
+        { replacements: { dataStartDate: dataStartDate || null }, type: Sequelize.QueryTypes.SELECT }
+      );
+      const cancelled = Number(row?.cancelled) || 0;
+      const refunded = Number(row?.refunded) || 0;
+      return { cancelled, refunded, total: cancelled + refunded };
     } catch (error) {
       throw Error.SomethingWentWrong("Failed to fetch cancelled/refunded orders");
     }
@@ -2983,38 +2992,6 @@ saveSuccessfulNotificationTokens: async (successTokens) => {
       throw Error.SomethingWentWrong("Failed to fetch loyalty status counts");
     }
   },
-  // Dashboard "Customer Segments" donut — reuses getLoyaltyStatusCounts,
-  // folds new_user+first_booking into one "New User" bucket (mockup only
-  // has 5 labeled slots; a single-booking customer hasn't repeated yet),
-  // and adds an "Inactive" bucket from User.status (separate from
-  // loyalty_status) so every account is counted exactly once.
-  getCustomerSegments: async () => {
-    try {
-      const { tiers, total: activeTotal } = await adminDbController.app.getLoyaltyStatusCounts();
-      const inactiveCount = await adminDbController.Models.User.count({
-        where: { status: "inactive" },
-      });
-
-      const segmentDefs = [
-        { key: "new_user", label: "New User", count: tiers.new_user + tiers.first_booking, color: "#10B981" },
-        { key: "repeat_user", label: "Repeat User", count: tiers.repeat, color: "#3B82F6" },
-        { key: "loyal_user", label: "Loyal User", count: tiers.loyal, color: "#F59E0B" },
-        { key: "vip_user", label: "VIP User", count: tiers.vip, color: "#EF4444" },
-        { key: "inactive", label: "Inactive", count: inactiveCount, color: "#9CA3AF" },
-      ];
-
-      const grandTotal = activeTotal + inactiveCount;
-      const segments = segmentDefs.map((s) => ({
-        ...s,
-        percentage: grandTotal > 0 ? Number(((s.count / grandTotal) * 100).toFixed(1)) : 0,
-      }));
-
-      return { segments, total: grandTotal };
-    } catch (error) {
-      console.log("🚀 ~ getCustomerSegments error:", error);
-      throw Error.SomethingWentWrong("Failed to compute customer segments");
-    }
-  },
   // % of each month's bookers who had already booked before (repeat rate),
   // last 6 months, zero-filled. Uses ROW_NUMBER() per user ordered by
   // booking_date to determine which bookings are a user's 2nd-or-later.
@@ -3077,18 +3054,33 @@ saveSuccessfulNotificationTokens: async (successTokens) => {
 
       const bookingRows = await adminDbController.connection.query(
         `
+        SELECT DATE_FORMAT(booking_date, '%Y-%m') AS month, COUNT(*) AS bookings_value
+        FROM appointments
+        WHERE status = 'completed' AND booking_date >= ${monthFloor}
+          AND (:dataStartDate IS NULL OR booking_date >= :dataStartDate)
+        GROUP BY month
+        `,
+        { replacements: { dataStartDate: dataStartDate || null }, type: Sequelize.QueryTypes.SELECT }
+      );
+
+      // First-Time and Repeat count customers, not bookings, so that
+      // First-Time + Repeat = Active Users for every month. A customer is
+      // first-time in the month of their first completed booking (since the
+      // cutoff) and repeat in every later month they book in; several
+      // bookings in one month still count once.
+      const customerRows = await adminDbController.connection.query(
+        `
         SELECT
           month,
-          SUM(CASE WHEN rn = 1 THEN 1 ELSE 0 END) AS first_time_value,
-          SUM(CASE WHEN rn > 1 THEN 1 ELSE 0 END) AS repeat_value,
-          COUNT(*) AS bookings_value
+          SUM(month = first_month) AS first_time_value,
+          SUM(month > first_month) AS repeat_value
         FROM (
-          SELECT
+          SELECT DISTINCT
             user_id,
             DATE_FORMAT(booking_date, '%Y-%m') AS month,
-            ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY booking_date) AS rn
+            DATE_FORMAT(MIN(booking_date) OVER (PARTITION BY user_id), '%Y-%m') AS first_month
           FROM appointments
-          WHERE status = 'completed'
+          WHERE status = 'completed' AND user_id IS NOT NULL
             AND (:dataStartDate IS NULL OR booking_date >= :dataStartDate)
         ) t
         WHERE month >= DATE_FORMAT(DATE_SUB(NOW(), INTERVAL 6 MONTH), '%Y-%m')
@@ -3098,8 +3090,8 @@ saveSuccessfulNotificationTokens: async (successTokens) => {
       );
 
       const usersByMonth = new Map(usersRows.map((r) => [r.month, Number(r.value) || 0]));
-      const firstTimeByMonth = new Map(bookingRows.map((r) => [r.month, Number(r.first_time_value) || 0]));
-      const repeatByMonth = new Map(bookingRows.map((r) => [r.month, Number(r.repeat_value) || 0]));
+      const firstTimeByMonth = new Map(customerRows.map((r) => [r.month, Number(r.first_time_value) || 0]));
+      const repeatByMonth = new Map(customerRows.map((r) => [r.month, Number(r.repeat_value) || 0]));
       const bookingsByMonth = new Map(bookingRows.map((r) => [r.month, Number(r.bookings_value) || 0]));
 
       const months = buildLastNMonths(6);
