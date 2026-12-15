@@ -1511,6 +1511,7 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
           {
             where: {
               id: data.id,
+              store_id: id,
             },
           },
         );
@@ -5221,5 +5222,378 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
       );
 
       return await partnerDbController.app.getOnboardingStateV2(storeId);
+    },
+
+    getHomeDashboardV2: async (storeId) => {
+      const store = await Store.findByPk(storeId);
+      if (!store) {
+        throw Error.NotFound("Store not found");
+      }
+
+      const onboarding = await partnerDbController.app.getOnboardingStateV2(storeId);
+      const now = new Date();
+      const istNow = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+      const todayIst = istNow.toISOString().slice(0, 10);
+
+      const lastWeekDate = new Date(istNow);
+      lastWeekDate.setUTCDate(lastWeekDate.getUTCDate() - 7);
+      const lastWeekIst = lastWeekDate.toISOString().slice(0, 10);
+
+      // Monday of current IST week
+      const dayOfWeekMon0 = (istNow.getUTCDay() + 6) % 7;
+      const weekStartDate = new Date(istNow);
+      weekStartDate.setUTCDate(weekStartDate.getUTCDate() - dayOfWeekMon0);
+      const weekStartIst = weekStartDate.toISOString().slice(0, 10);
+
+      // Month start / prev month start
+      const year = istNow.getUTCFullYear();
+      const month = istNow.getUTCMonth();
+      const monthStartIst = `${year}-${String(month + 1).padStart(2, "0")}-01`;
+      const prevMonthDate = new Date(Date.UTC(year, month - 1, 1));
+      const prevMonthStartIst = prevMonthDate.toISOString().slice(0, 10);
+
+      // Next Friday payout label
+      const fridayOffset = (5 - istNow.getUTCDay() + 7) % 7 || 7;
+      const nextFriday = new Date(istNow);
+      nextFriday.setUTCDate(nextFriday.getUTCDate() + fridayOffset);
+      const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      const monthNames = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+      ];
+      const payoutDateLabel = `${dayNames[nextFriday.getUTCDay()]}, ${nextFriday.getUTCDate()} ${monthNames[nextFriday.getUTCMonth()]}`;
+      const comparisonLabel = `vs last ${dayNames[lastWeekDate.getUTCDay()]}`;
+
+      const formatTime12 = (hhmm) => {
+        if (!hhmm || typeof hhmm !== "string") return "";
+        const [hRaw, mRaw] = hhmm.split(":");
+        const h = Number(hRaw);
+        const m = Number(mRaw || 0);
+        if (Number.isNaN(h)) return hhmm;
+        const suffix = h >= 12 ? "PM" : "AM";
+        const h12 = h % 12 === 0 ? 12 : h % 12;
+        return `${h12}:${String(m).padStart(2, "0")} ${suffix}`;
+      };
+
+      const closureReason = await findClosureReason(storeId, todayIst);
+      let todayHoursLabel = "9:00 AM – 8:00 PM";
+      if (closureReason) {
+        todayHoursLabel = `Closed today · ${closureReason}`;
+      } else if (Array.isArray(store.shifts) && store.shifts.length > 0) {
+        const firstShift = store.shifts[0];
+        const lastShift = store.shifts[store.shifts.length - 1];
+        if (firstShift?.from && lastShift?.to) {
+          todayHoursLabel = `${formatTime12(firstShift.from)} – ${formatTime12(lastShift.to)}`;
+        }
+      } else if (store.opening_time && store.closing_time) {
+        todayHoursLabel = `${formatTime12(String(store.opening_time))} – ${formatTime12(String(store.closing_time))}`;
+      }
+
+      const [kpiRow] = await connection.query(
+        `
+        SELECT
+          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) = :todayIst AND status IN ('booked','confirmed','completed') THEN amount ELSE 0 END), 0) AS today_revenue,
+          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) = :lastWeekIst AND status IN ('booked','confirmed','completed') THEN amount ELSE 0 END), 0) AS last_week_revenue,
+          SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) = :todayIst AND status = 'completed' THEN 1 ELSE 0 END) AS today_done,
+          SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) = :todayIst AND status IN ('booked','confirmed') THEN 1 ELSE 0 END) AS today_remaining,
+          COALESCE(SUM(CASE WHEN status IN ('booked','confirmed','completed') THEN amount ELSE 0 END), 0) AS overall_revenue,
+          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :monthStartIst AND status IN ('booked','confirmed','completed') THEN amount ELSE 0 END), 0) AS month_revenue,
+          SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :monthStartIst AND status IN ('booked','confirmed','completed') THEN 1 ELSE 0 END) AS month_bookings,
+          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :prevMonthStartIst AND DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) < :monthStartIst AND status IN ('booked','confirmed','completed') THEN amount ELSE 0 END), 0) AS prev_month_revenue,
+          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :weekStartIst AND status = 'completed' THEN amount ELSE 0 END), 0) AS week_completed_revenue,
+          SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :weekStartIst AND status = 'completed' THEN 1 ELSE 0 END) AS week_completed_count
+        FROM appointments
+        WHERE store_id = :storeId
+        `,
+        {
+          replacements: {
+            storeId,
+            todayIst,
+            lastWeekIst,
+            monthStartIst,
+            prevMonthStartIst,
+            weekStartIst,
+          },
+          type: Sequelize.QueryTypes.SELECT,
+        },
+      );
+
+      const [ratingRow] = await connection.query(
+        `
+        SELECT ROUND(COALESCE(AVG(rating), 0), 1) AS avg_rating
+        FROM Reviews
+        WHERE store_id = :storeId
+        `,
+        {
+          replacements: { storeId },
+          type: Sequelize.QueryTypes.SELECT,
+        },
+      );
+
+      const unreadAlertsCount = await Models.PartnerNotificationLogs.count({
+        where: { partner_id: storeId, is_read: false },
+      });
+
+      const upcomingRows = await appointments.findAll({
+        attributes: [
+          "id",
+          "user_id",
+          "booking_date",
+          "slot_id",
+          "amount",
+          "payment_status",
+          "status",
+          "customer_name",
+        ],
+        where: {
+          store_id: storeId,
+          booking_date: { [Op.gte]: new Date(`${todayIst}T00:00:00+05:30`) },
+          status: { [Op.in]: ["booked", "confirmed"] },
+        },
+        include: [
+          {
+            model: User,
+            attributes: ["firstname", "lastname", "phone"],
+            required: false,
+          },
+          {
+            model: Slots,
+            as: "Slot",
+            attributes: ["from", "to"],
+            required: false,
+          },
+        ],
+        order: [
+          ["booking_date", "ASC"],
+          [Sequelize.col("Slot.from"), "ASC"],
+        ],
+        limit: 6,
+      });
+
+      const formattedUpcoming = [];
+      for (const row of upcomingRows) {
+        const plain = row.toJSON();
+        const items = await appointment_items.findAll({
+          where: { appointment_id: plain.id },
+          include: [
+            {
+              model: StoreServices,
+              attributes: ["service_name"],
+              required: false,
+            },
+          ],
+        });
+        const serviceNames = items
+          .map((item) => item.StoreService?.service_name)
+          .filter(Boolean);
+        const rawCategory = serviceNames[0] || "SERVICE";
+
+        const customerFullName =
+          plain.customer_name ||
+          [plain.User?.firstname, plain.User?.lastname].filter(Boolean).join(" ").trim() ||
+          "Guest Customer";
+        const slotFrom = formatSlotTime(plain.Slot?.from);
+        const apptIso = buildAppointmentDateTime(plain.booking_date, plain.Slot?.from);
+        let timeLabel = "Today";
+        let timeMain = "--:--";
+        let timeMeridiem = "";
+        if (slotFrom) {
+          const [hhStr, mmStr] = slotFrom.split(":");
+          const hh = Number(hhStr);
+          const suffix = hh >= 12 ? "PM" : "AM";
+          const h12 = hh % 12 === 0 ? 12 : hh % 12;
+          timeMain = `${h12}:${mmStr}`;
+          timeMeridiem = suffix;
+          timeLabel = `${h12}:${mmStr} ${suffix}`;
+        }
+        let minutesUntil = null;
+        if (apptIso) {
+          const diffMs = new Date(apptIso).getTime() - now.getTime();
+          minutesUntil = Math.round(diffMs / 60000);
+        }
+
+        formattedUpcoming.push({
+          id: plain.id,
+          customer_name: customerFullName,
+          services_label: serviceNames.length > 0 ? serviceNames.join(" + ") : "Salon service",
+          service_category: String(rawCategory).toUpperCase(),
+          slot_time_label: timeLabel,
+          time_part: timeMain,
+          meridiem_part: timeMeridiem,
+          appointment_at: apptIso,
+          booking_date: toIstDatePart(plain.booking_date),
+          minutes_until: minutesUntil,
+          amount: Number(plain.amount || 0),
+          payment_status: plain.payment_status || "paid",
+          status: plain.status || "booked",
+        });
+      }
+
+      const todayRevenue = Number(kpiRow?.today_revenue || 0);
+      const lastWeekRevenue = Number(kpiRow?.last_week_revenue || 0);
+      const todayChangePct =
+        lastWeekRevenue > 0
+          ? Math.round(((todayRevenue - lastWeekRevenue) / lastWeekRevenue) * 100)
+          : 0;
+
+      const monthRevenue = Number(kpiRow?.month_revenue || 0);
+      const prevMonthRevenue = Number(kpiRow?.prev_month_revenue || 0);
+      const monthChangePct =
+        prevMonthRevenue > 0
+          ? Math.round(((monthRevenue - prevMonthRevenue) / prevMonthRevenue) * 100)
+          : 0;
+
+      const sinceDate = store.createdAt ? new Date(store.createdAt) : now;
+      const sinceLabel = `since ${monthNames[sinceDate.getUTCMonth()]} ${sinceDate.getUTCFullYear()}`;
+
+      const salonName = (store.name || "").trim() || "Glow Studio";
+      const initials = salonName
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map((w) => w[0].toUpperCase())
+        .join("") || "GL";
+
+      const upNext = formattedUpcoming.length > 0 ? formattedUpcoming[0] : null;
+      const upcomingList = formattedUpcoming.length > 1 ? formattedUpcoming.slice(1) : [];
+
+      let cancelFees;
+      try {
+        const [cancelRow] = await connection.query(
+          `
+          SELECT COUNT(*) AS salon_cancels
+          FROM refund_requests rr
+          INNER JOIN appointments a ON a.id = rr.appointment_id
+          WHERE a.store_id = :storeId
+            AND DATE(DATE_ADD(a.booking_date, INTERVAL 330 MINUTE)) >= :weekStartIst
+            AND rr.reason LIKE 'Salon%'
+          `,
+          {
+            replacements: { storeId, weekStartIst },
+            type: Sequelize.QueryTypes.SELECT,
+          },
+        );
+        cancelFees = Number(cancelRow?.salon_cancels || 0) * 200;
+      } catch {
+        cancelFees = 0;
+      }
+
+      return {
+        store_id: store.id,
+        initials,
+        owner_name: (store.owner_name || "").trim() || salonName,
+        salon_name: salonName,
+        partner_code: onboarding.partner_code || `GLP-${100000 + Number(store.id)}`,
+        is_open: Boolean(store.is_online !== false && !closureReason),
+        is_online: store.is_online !== false,
+        today_hours_label: todayHoursLabel,
+        unread_alerts_count: Number(unreadAlertsCount || 0),
+        is_profile_complete: onboarding.is_profile_complete,
+        missing_sections: onboarding.missing_sections,
+        first_missing_step: onboarding.first_missing_step,
+        kpis: {
+          today_revenue: todayRevenue,
+          today_revenue_change_pct: todayChangePct,
+          today_comparison_label: comparisonLabel,
+          today_appointments_total:
+            Number(kpiRow?.today_done || 0) + Number(kpiRow?.today_remaining || 0),
+          today_appointments_done: Number(kpiRow?.today_done || 0),
+          today_appointments_remaining: Number(kpiRow?.today_remaining || 0),
+          overall_revenue: Number(kpiRow?.overall_revenue || 0),
+          since_label: sinceLabel,
+          month_revenue: monthRevenue,
+          month_bookings: Number(kpiRow?.month_bookings || 0),
+          month_change_pct: monthChangePct,
+        },
+        up_next: upNext,
+        next_payout: {
+          amount: Number(kpiRow?.week_completed_revenue || 0),
+          completed_bookings_this_week: Number(kpiRow?.week_completed_count || 0),
+          payout_date_label: payoutDateLabel,
+          security_deposit: Number(store.security_deposit ?? 2000),
+          cancel_fees: cancelFees,
+          rating: Number(ratingRow?.avg_rating || 0),
+        },
+        upcoming_bookings: upcomingList,
+      };
+    },
+
+    setStoreOnlineStatusV2: async (storeId, isOpen) => {
+      const store = await Store.findByPk(storeId);
+      if (!store) {
+        throw Error.NotFound("Store not found");
+      }
+      await Store.update(
+        { is_online: Boolean(isOpen) },
+        { where: { id: storeId } },
+      );
+      return { is_open: Boolean(isOpen) };
+    },
+
+    checkInBookingV2: async (storeId, appointmentId) => {
+      const booking = await appointments.findOne({
+        where: { id: appointmentId, store_id: storeId },
+      });
+      if (!booking) {
+        throw Error.NotFound("Booking not found");
+      }
+      if (["cancelled", "refunded", "completed"].includes(booking.status)) {
+        throw Error.BadRequest(`Booking cannot be checked in from state "${booking.status}"`);
+      }
+      if (booking.status !== "confirmed") {
+        await appointments.update(
+          { status: "confirmed" },
+          { where: { id: appointmentId, store_id: storeId } },
+        );
+      }
+      return { id: booking.id, status: "confirmed" };
+    },
+
+    getAlertsV2: async (storeId, category = "all") => {
+      const whereClause = { partner_id: storeId };
+      if (category && category !== "all") {
+        whereClause.category = category;
+      }
+      const [items, unreadCount] = await Promise.all([
+        Models.PartnerNotificationLogs.findAll({
+          where: whereClause,
+          order: [
+            ["date", "DESC"],
+            ["id", "DESC"],
+          ],
+          limit: 100,
+        }),
+        Models.PartnerNotificationLogs.count({
+          where: { partner_id: storeId, is_read: false },
+        }),
+      ]);
+      return {
+        unread_count: Number(unreadCount || 0),
+        items: items.map((n) => ({
+          id: n.id,
+          title: n.title || "Notification",
+          description: n.description || "",
+          category: n.category || "booking",
+          is_read: Boolean(n.is_read),
+          read_at: n.read_at || null,
+          date: n.date || null,
+          image: n.image || null,
+        })),
+      };
+    },
+
+    markAlertsReadV2: async (storeId, { alertId, all = false } = {}) => {
+      const where = { partner_id: storeId, is_read: false };
+      if (!all && alertId) {
+        where.id = alertId;
+      }
+      await Models.PartnerNotificationLogs.update(
+        { is_read: true, read_at: new Date() },
+        { where },
+      );
+      const unreadCount = await Models.PartnerNotificationLogs.count({
+        where: { partner_id: storeId, is_read: false },
+      });
+      return { unread_count: Number(unreadCount || 0) };
     },
   }));

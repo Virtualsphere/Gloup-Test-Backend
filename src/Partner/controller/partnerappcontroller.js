@@ -1993,3 +1993,77 @@ export const lookupIfscV2 = async (req, res) => {
     });
   }
 };
+
+export const getHomeDashboardV2 = async (req, res) => {
+  try {
+    const data = await partnerappmiddleware.addstore.getHomeDashboardV2({
+      user: req.user,
+    });
+    res.status(200).json({ success: true, data });
+  } catch (error) {
+    res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Something went wrong",
+    });
+  }
+};
+
+export const updateStoreStatusV2 = async (req, res) => {
+  try {
+    const data = await partnerappmiddleware.addstore.updateStoreStatusV2({
+      user: req.user,
+      body: req.body,
+    });
+    res.status(200).json({ success: true, data });
+  } catch (error) {
+    res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Something went wrong",
+    });
+  }
+};
+
+export const checkInBookingV2 = async (req, res) => {
+  try {
+    const data = await partnerappmiddleware.addstore.checkInBookingV2({
+      user: req.user,
+      bookingId: req.params.id,
+    });
+    res.status(200).json({ success: true, message: "Checked in", data });
+  } catch (error) {
+    res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Something went wrong",
+    });
+  }
+};
+
+export const getAlertsV2 = async (req, res) => {
+  try {
+    const data = await partnerappmiddleware.addstore.getAlertsV2({
+      user: req.user,
+      category: req.query?.category,
+    });
+    res.status(200).json({ success: true, data });
+  } catch (error) {
+    res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Something went wrong",
+    });
+  }
+};
+
+export const markAlertsReadV2 = async (req, res) => {
+  try {
+    const data = await partnerappmiddleware.addstore.markAlertsReadV2({
+      user: req.user,
+      body: req.body,
+    });
+    res.status(200).json({ success: true, data });
+  } catch (error) {
+    res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Something went wrong",
+    });
+  }
+};

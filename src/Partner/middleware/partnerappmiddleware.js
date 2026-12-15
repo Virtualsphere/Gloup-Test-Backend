@@ -1197,35 +1197,25 @@ partnerappmiddleware.addstore = {
     }
   },
 
-  getDashboardData: async ({ body }) => {
+  getDashboardData: async ({ body, user }) => {
     try {
-      console.log(body.id);
+      const storeId = user?.id || body?.id;
+      if (!storeId) {
+        throw Error.AuthenticationFailed("Partner not authenticated");
+      }
 
-      const isStoreCompleted = await partnerDbController.app.getStoreCompleted(
-        body.id,
-      );
-      console.log(isStoreCompleted.length);
-      // if (isStoreCompleted.length === 0)
-      //    return null
-
+      await partnerDbController.app.getStoreCompleted(storeId);
       const totalEarnings = await partnerDbController.app.getTotalEarnings(
-        body.id,
+        storeId,
       );
       const todayBookings = await partnerDbController.app.getTodayBookings(
-        body.id,
+        storeId,
       );
       const completedAppointments =
-        await partnerDbController.app.getCompletedAppointments(body.id);
+        await partnerDbController.app.getCompletedAppointments(storeId);
       const pendingAppointments =
-        await partnerDbController.app.getPendingAppointments(body.id);
+        await partnerDbController.app.getPendingAppointments(storeId);
 
-      console.log(
-        "GetDashboardData: ",
-        totalEarnings,
-        todayBookings,
-        completedAppointments,
-        pendingAppointments,
-      );
       return {
         totalEarnings: totalEarnings[0].total_amount,
         totalBookings: totalEarnings[0].bookings,
@@ -1234,6 +1224,7 @@ partnerappmiddleware.addstore = {
         pendingAppointments: pendingAppointments[0].appointments_pending,
       };
     } catch (error) {
+      if (error.status) throw error;
       throw Error.SomethingWentWrong(`Get Dashboard Data ${error}`);
     }
   },
@@ -3527,5 +3518,56 @@ partnerappmiddleware.addstore = {
       if (error.status) throw error;
       throw Error.SomethingWentWrong("Unable to verify IFSC right now");
     }
+  },
+
+  getHomeDashboardV2: async ({ user }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    return await partnerDbController.app.getHomeDashboardV2(user.id);
+  },
+
+  updateStoreStatusV2: async ({ user, body }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    const isOpen = body?.is_open !== false;
+    const result = await partnerDbController.app.setStoreOnlineStatusV2(
+      user.id,
+      isOpen,
+    );
+    await partnerDbController.Models.StoreSession.update(
+      { updated_at: isOpen ? new Date() : new Date(0) },
+      { where: { storeId: user.id, status: "active" } },
+    );
+    try {
+      const presence = await import("../../core/utils/presenceService.js");
+      if (isOpen) await presence.markPartnerOnline(user.id);
+      else await presence.markPartnerOffline(user.id);
+    } catch (presenceErr) {
+      console.warn(
+        "[StoreStatusV2] Partner presence Redis update failed:",
+        presenceErr?.message || presenceErr,
+      );
+    }
+    return result;
+  },
+
+  checkInBookingV2: async ({ user, bookingId }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    const id = Number(bookingId);
+    if (!Number.isInteger(id) || id <= 0) {
+      throw Error.BadRequest("Valid booking ID is required");
+    }
+    return await partnerDbController.app.checkInBookingV2(user.id, id);
+  },
+
+  getAlertsV2: async ({ user, category }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    return await partnerDbController.app.getAlertsV2(user.id, category || "all");
+  },
+
+  markAlertsReadV2: async ({ user, body }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    return await partnerDbController.app.markAlertsReadV2(user.id, {
+      alertId: body?.alert_id ? Number(body.alert_id) : undefined,
+      all: body?.all === true || !body?.alert_id,
+    });
   },
 };

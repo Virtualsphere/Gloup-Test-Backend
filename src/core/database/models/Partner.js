@@ -192,6 +192,8 @@ Store.init({
   partner_code: { type: DataTypes.STRING(24), allowNull: true },
   otp_attempts: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
   shifts: { type: DataTypes.JSON, allowNull: true },
+  is_online: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+  security_deposit: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 2000 },
 }, {
   sequelize: connection,
   timestamps: true,
@@ -470,6 +472,20 @@ PartnerNotificationLogs.init({
   },
   status: {
     type: DataTypes.ENUM('active', 'inactive'),
+    allowNull: true,
+  },
+  category: {
+    type: DataTypes.STRING(32),
+    allowNull: true,
+    defaultValue: 'booking',
+  },
+  is_read: {
+    type: DataTypes.BOOLEAN,
+    allowNull: false,
+    defaultValue: false,
+  },
+  read_at: {
+    type: DataTypes.DATE,
     allowNull: true,
   },
   date: {
