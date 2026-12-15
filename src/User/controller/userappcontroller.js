@@ -1595,3 +1595,23 @@ export const userHeartbeat = async (req, res) => {
       });
     });
 };
+
+export const getBannerOffersV2 = async (req, res) => {
+  try {
+    const data = await userappmiddleware.user.getBannerOffersV2({
+      user: req.user || null,
+      body: { ...(req.query || {}), ...(req.body || {}) },
+    });
+    res.set("Cache-Control", "private, no-store");
+    return res.status(200).json({
+      success: true,
+      data,
+    });
+  } catch (error) {
+    console.error("getBannerOffersV2 error:", error);
+    return res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Failed to fetch banner offers",
+    });
+  }
+};

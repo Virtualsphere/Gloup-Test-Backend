@@ -3551,4 +3551,320 @@ userappmiddleware.user = {
         }
     },
 
+    getBannerOffersV2: async ({ user, body }) => {
+        try {
+            const {
+                bannerId = null,
+                lat = 22.7196,
+                lng = 75.8577,
+                page = 1,
+                limit = 10,
+                sort = "biggest_discount",
+                dealFilter = "all",
+                gender = null,
+                minRating = null,
+                maxPrice = null,
+                maxDistance = 50,
+            } = body || {};
+
+            const parsedLat = Number(lat) || 22.7196;
+            const parsedLng = Number(lng) || 75.8577;
+            const parsedPage = Math.max(1, Number(page) || 1);
+            const parsedLimit = Math.min(50, Math.max(1, Number(limit) || 10));
+
+            let banner = null;
+            if (bannerId != null && String(bannerId).trim() !== "") {
+                banner = await userDbController.Models.Banner.findOne({
+                    where: { id: Number(bannerId), status: "active" },
+                    raw: true,
+                });
+            }
+            if (!banner) {
+                banner = await userDbController.Models.Banner.findOne({
+                    where: { status: "active", place: "user" },
+                    order: [["sort_order", "ASC"], ["id", "DESC"]],
+                    raw: true,
+                });
+            }
+
+            let rawConfig = banner?.campaign_config || null;
+            if (typeof rawConfig === "string") {
+                try {
+                    rawConfig = JSON.parse(rawConfig);
+                } catch (_) {
+                    rawConfig = null;
+                }
+            }
+            const cfg = (rawConfig && typeof rawConfig === "object") ? rawConfig : {};
+
+            const [{ rawData }, categoryDiscounts] = await Promise.all([
+                userDbController.app.getNearbyStoresv2({
+                    latitude: parsedLat,
+                    longitude: parsedLng,
+                    gender,
+                    radius: Math.min(Number(maxDistance) || 50, 100),
+                    user_id: user?.id || null,
+                    limit: 50,
+                    page: 1,
+                    sort: "distance",
+                    minRating: minRating != null ? Number(minRating) : null,
+                    maxPrice: maxPrice != null ? Number(maxPrice) : null,
+                    hasOffers: false,
+                }),
+                getActiveCategoryDiscountsMap(),
+            ]);
+
+            let favoriteIds = new Set();
+            if (user?.id) {
+                const favRows = await userDbController.Models.Favourites.findAll({
+                    where: { user_id: user.id, status: "active" },
+                    attributes: ["store_id"],
+                    raw: true,
+                });
+                favoriteIds = new Set(favRows.map((f) => Number(f.store_id)));
+            }
+
+            const baseFormatted = formatNearbyStores(rawData, {
+                bookingCount: user?.paid_booking_count ?? null,
+                categoryDiscounts,
+            });
+
+            const parseRawServices = (rawList) => {
+                if (Array.isArray(rawList)) return rawList;
+                if (typeof rawList === "string") {
+                    try {
+                        const parsed = JSON.parse(rawList);
+                        return Array.isArray(parsed) ? parsed : [];
+                    } catch (_) {
+                        return [];
+                    }
+                }
+                return [];
+            };
+
+            let globalMinPrice = null;
+            let globalMaxDiscount = 0;
+
+            const enriched = baseFormatted.map((formatted, idx) => {
+                const rawStore = rawData[idx] || {};
+                const services = parseRawServices(rawStore.servicesList)
+                    .map((s) => {
+                        const orig = Number(s.price ?? s.discountedPrice ?? 0);
+                        const disc = Number(s.discountedPrice ?? s.price ?? orig);
+                        if (!orig && !disc) return null;
+                        const pct = orig > disc && orig > 0
+                            ? Math.round(((orig - disc) / orig) * 100)
+                            : 0;
+                        if (disc > 0 && (globalMinPrice === null || disc < globalMinPrice)) {
+                            globalMinPrice = disc;
+                        }
+                        if (pct > globalMaxDiscount) {
+                            globalMaxDiscount = pct;
+                        }
+                        return {
+                            name: String(s.name || "").trim(),
+                            price: orig,
+                            discountedPrice: disc,
+                            discountPercent: pct,
+                            savings: Math.max(0, orig - disc),
+                        };
+                    })
+                    .filter((s) => s && s.name.length > 0)
+                    .sort((a, b) => {
+                        if ((a.discountedPrice <= 9) !== (b.discountedPrice <= 9)) {
+                            return a.discountedPrice <= 9 ? -1 : 1;
+                        }
+                        if (b.discountPercent !== a.discountPercent) {
+                            return b.discountPercent - a.discountPercent;
+                        }
+                        return a.discountedPrice - b.discountedPrice;
+                    });
+
+                const discountedOnly = services.filter(
+                    (s) => s.discountedPrice < s.price || s.discountedPrice <= 9
+                );
+                const dealSource = discountedOnly.length > 0 ? discountedOnly : services;
+                const featuredDeals = dealSource.slice(0, 2);
+                const topDeal = dealSource[0] || null;
+                const remainingCount = Math.max(0, dealSource.length - 1);
+                const maxOtherPct = dealSource.slice(1).reduce(
+                    (acc, s) => Math.max(acc, s.discountPercent),
+                    0
+                );
+
+                const isFav = favoriteIds.has(Number(formatted.id)) || formatted.isFavorite;
+                const nextSlotShort = formatted.nextSlot
+                    ? String(formatted.nextSlot).replace(/^today,\s*/i, "")
+                    : null;
+
+                return {
+                    ...formatted,
+                    isFavorite: isFav,
+                    isSignature: Boolean(formatted.isPremium || Number(formatted.rating || 0) >= 4.5),
+                    dealsCount: dealSource.length,
+                    nextSlotShort,
+                    featuredDeals,
+                    bestDiscountPercent: topDeal?.discountPercent || 0,
+                    minDealPrice: services.reduce(
+                        (min, s) => Math.min(min, s.discountedPrice),
+                        services[0]?.discountedPrice ?? 999999
+                    ),
+                    highlightDeal: topDeal
+                        ? {
+                              badgeText: topDeal.discountedPrice <= 9
+                                  ? `₹${Math.round(topDeal.discountedPrice)}`
+                                  : topDeal.discountPercent > 0
+                                      ? `${topDeal.discountPercent}%`
+                                      : `₹${Math.round(topDeal.discountedPrice)}`,
+                              isFlatPrice: topDeal.discountedPrice <= 9 || topDeal.discountPercent === 0,
+                              serviceName: topDeal.name,
+                              discountedPrice: Math.round(topDeal.discountedPrice),
+                              originalPrice: topDeal.price > topDeal.discountedPrice
+                                  ? Math.round(topDeal.price)
+                                  : null,
+                              discountPercent: topDeal.discountPercent,
+                          }
+                        : null,
+                    moreDealsLabel: remainingCount > 0
+                        ? (maxOtherPct > 0
+                            ? `+ ${remainingCount} more ${remainingCount === 1 ? "deal" : "deals"} up to ${maxOtherPct}% off`
+                            : `+ ${remainingCount} more ${remainingCount === 1 ? "deal" : "deals"}`)
+                        : null,
+                };
+            });
+
+            const targetedStoreId = banner?.store_id ? Number(banner.store_id) : null;
+            const signaturePool = targetedStoreId
+                ? enriched.filter((s) => Number(s.id) === targetedStoreId).concat(
+                      enriched.filter((s) => Number(s.id) !== targetedStoreId)
+                  )
+                : [...enriched].sort((a, b) => {
+                      if (b.isSignature !== a.isSignature) return b.isSignature ? 1 : -1;
+                      if (b.rating !== a.rating) return b.rating - a.rating;
+                      return (a.distance ?? 999) - (b.distance ?? 999);
+                  });
+
+            const signatureSalons = signaturePool
+                .filter((s) => s.featuredDeals.length > 0)
+                .slice(0, 5);
+
+            let filtered = enriched.filter((s) => s.highlightDeal !== null);
+            switch (String(dealFilter || "all").toLowerCase()) {
+                case "deals_9":
+                    filtered = filtered.filter((s) => s.minDealPrice <= 9);
+                    break;
+                case "under_199":
+                    filtered = filtered.filter((s) => s.minDealPrice <= 199);
+                    break;
+                case "under_499":
+                    filtered = filtered.filter((s) => s.minDealPrice <= 499);
+                    break;
+                case "rating_4":
+                    filtered = filtered.filter((s) => Number(s.rating || 0) >= 4.0);
+                    break;
+                default:
+                    break;
+            }
+
+            switch (String(sort || "biggest_discount").toLowerCase()) {
+                case "nearest":
+                case "distance":
+                    filtered.sort((a, b) => (a.distance ?? 999) - (b.distance ?? 999));
+                    break;
+                case "rating":
+                    filtered.sort((a, b) => (b.rating || 0) - (a.rating || 0));
+                    break;
+                case "price_asc":
+                    filtered.sort((a, b) => a.minDealPrice - b.minDealPrice);
+                    break;
+                case "biggest_discount":
+                default:
+                    filtered.sort((a, b) => {
+                        if (b.bestDiscountPercent !== a.bestDiscountPercent) {
+                            return b.bestDiscountPercent - a.bestDiscountPercent;
+                        }
+                        return (a.distance ?? 999) - (b.distance ?? 999);
+                    });
+                    break;
+            }
+
+            const totalRecords = filtered.length;
+            const totalPages = Math.max(1, Math.ceil(totalRecords / parsedLimit));
+            const startIdx = (parsedPage - 1) * parsedLimit;
+            const pagedOffers = filtered.slice(startIdx, startIdx + parsedLimit);
+
+            const endsAtDate = banner?.end_date ? new Date(banner.end_date) : null;
+            const validEnd = endsAtDate && !isNaN(endsAtDate.getTime())
+                ? endsAtDate
+                : new Date(Date.now() + ((4 * 24 + 12) * 3600 + 36 * 60) * 1000);
+            const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            const defaultTill = `Till ${validEnd.getUTCDate()} ${months[validEnd.getUTCMonth()]}`;
+
+            const campaignTitle = cfg.title || banner?.name || "Festive Glow-Up";
+            const heroPriceLabel = cfg.heroPriceLabel || `₹${globalMinPrice ?? 9}`;
+            const defaultPerks = [
+                {
+                    title: heroPriceLabel,
+                    subtitle: "Threading & trims on your first visit",
+                    isAccent: false,
+                },
+                {
+                    title: `${globalMaxDiscount > 0 ? globalMaxDiscount : 60}%`,
+                    subtitle: "Off hair, skin & spa menus",
+                    isAccent: false,
+                },
+                {
+                    title: "Free",
+                    subtitle: "Hair spa on bills above ₹1,499",
+                    isAccent: true,
+                },
+            ];
+
+            const defaultCollage = [
+                "http://169.58.105.116:5678/upload/figma-home/cat_facial.jpg",
+                "http://169.58.105.116:5678/upload/figma-home/cat_nails.jpg",
+                "http://169.58.105.116:5678/upload/figma-home/cat_styling.jpg",
+            ];
+
+            return {
+                campaign: {
+                    bannerId: banner?.id ?? null,
+                    title: campaignTitle,
+                    eyebrow: cfg.eyebrow || `GLOUP · ${String(campaignTitle).toUpperCase()}`,
+                    headlinePrefix: cfg.headlinePrefix || "Services from",
+                    heroPriceLabel,
+                    subtitle: cfg.subtitle || banner?.description || `Up to ${globalMaxDiscount > 0 ? globalMaxDiscount : 60}% off at ${Math.max(totalRecords, 1)}+ salons near you`,
+                    endsAt: validEnd.toISOString(),
+                    tillLabel: cfg.tillLabel || defaultTill,
+                    collageImages: Array.isArray(cfg.collageImages) && cfg.collageImages.length >= 3
+                        ? cfg.collageImages.slice(0, 3)
+                        : defaultCollage,
+                    perks: Array.isArray(cfg.perks) && cfg.perks.length > 0
+                        ? cfg.perks
+                        : defaultPerks,
+                    signatureSectionEyebrow: cfg.signatureSectionEyebrow || "HANDPICKED",
+                    signatureSectionTitle: cfg.signatureSectionTitle || "Signature salons",
+                    allOffersEyebrow: cfg.allOffersEyebrow || "ALL OFFERS",
+                    allOffersSuffix: cfg.allOffersSuffix || `salons on ${campaignTitle}`,
+                    terms: cfg.terms || "₹9 deal valid once per user on the first booking, on selected services. Prices include taxes.",
+                    shareText: cfg.shareText || `Check out GloUp ${campaignTitle}! Services starting ${heroPriceLabel} near you.`,
+                },
+                signatureSalons,
+                allOffers: {
+                    pagination: {
+                        page: parsedPage,
+                        limit: parsedLimit,
+                        totalRecords,
+                        totalPages,
+                    },
+                    salons: pagedOffers,
+                },
+            };
+        } catch (error) {
+            console.error("getBannerOffersV2 error:", error);
+            if (error.status) throw error;
+            throw Error.SomethingWentWrong(error.message || "Failed to fetch banner offers");
+        }
+    },
+
 }

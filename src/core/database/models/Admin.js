@@ -31,6 +31,7 @@ Banner.init({
   end_date: { type: DataTypes.DATE, allowNull: true },
   // Display order in the apps, lowest first.
   sort_order: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+  campaign_config: { type: DataTypes.JSON, allowNull: true },
   created_by: { type: DataTypes.INTEGER, allowNull: true },
   updated_at: { type: DataTypes.DATE, allowNull: true },
 
