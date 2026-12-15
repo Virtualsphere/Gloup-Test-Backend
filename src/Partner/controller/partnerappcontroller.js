@@ -1208,7 +1208,7 @@ export const createhirestudent = async (req, res) => {
 
 export const getTodayBookings = async (req, res) => {
   try {
-    const { store_id } = req.body;
+    const store_id = req.user?.id || req.body?.store_id;
     if (!store_id) {
       return res.status(400).json({
         success: false,
@@ -1908,6 +1908,84 @@ export const downloadMonthlyInvoice = async (req, res) => {
       pdfBuffer,
       `MonthlyInvoice_${req.user.id}_${month || new Date().toISOString().slice(0, 7)}.pdf`,
     );
+  } catch (error) {
+    res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Something went wrong",
+    });
+  }
+};
+
+export const getOnboardingStateV2 = async (req, res) => {
+  try {
+    const data = await partnerappmiddleware.addstore.getOnboardingStateV2({
+      user: req.user,
+    });
+    res.status(200).json({ success: true, data });
+  } catch (error) {
+    res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Something went wrong",
+    });
+  }
+};
+
+export const saveOnboardingDraftV2 = async (req, res) => {
+  try {
+    const data = await partnerappmiddleware.addstore.saveOnboardingDraftV2({
+      user: req.user,
+      body: req.body,
+    });
+    res.status(200).json({ success: true, data });
+  } catch (error) {
+    res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Something went wrong",
+    });
+  }
+};
+
+export const uploadOnboardingMediaV2 = async (req, res) => {
+  try {
+    const data = await partnerappmiddleware.addstore.uploadOnboardingMediaV2({
+      user: req.user,
+      body: req.body,
+      file: req.file,
+      files: req.files,
+    });
+    res.status(200).json({ success: true, data });
+  } catch (error) {
+    res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Something went wrong",
+    });
+  }
+};
+
+export const submitOnboardingV2 = async (req, res) => {
+  try {
+    const data = await partnerappmiddleware.addstore.submitOnboardingV2({
+      user: req.user,
+    });
+    res.status(200).json({
+      success: true,
+      message: "Submitted for review",
+      data,
+    });
+  } catch (error) {
+    res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Something went wrong",
+    });
+  }
+};
+
+export const lookupIfscV2 = async (req, res) => {
+  try {
+    const data = await partnerappmiddleware.addstore.lookupIfscV2({
+      code: req.params.code,
+    });
+    res.status(200).json({ success: true, data });
   } catch (error) {
     res.status(error.status || 500).json({
       success: false,

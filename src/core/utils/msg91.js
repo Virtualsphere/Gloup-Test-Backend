@@ -44,6 +44,17 @@ export const messagingFunction = {
         //     return { data: { type: "error", message: "Invalid OTP (Static 123456 only)" } };
         // }
     },
+    retryOTP: async ({ phone, retrytype = "voice" }) => {
+        const type = retrytype === "text" ? "text" : "voice";
+        const fullPhone = "91" + phone;
+        const endPoint = `https://api.msg91.com/api/v5/otp/retry?authkey=${process.env.AUTHKEY}&retrytype=${type}&mobile=${fullPhone}`;
+        try {
+            return await axios.get(endPoint, { timeout: 10000 });
+        } catch (error) {
+            console.error("❌ [MSG91] retryOTP error:", error?.response?.data || error.message);
+            throw Error.SomethingWentWrong("Unable to retry OTP right now");
+        }
+    },
     /* =====================================================================
        MARKETING SMS (bulk, static DLT-approved templates)
        ---------------------------------------------------------------------

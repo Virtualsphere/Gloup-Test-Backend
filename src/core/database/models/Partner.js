@@ -24,10 +24,6 @@ Store.init({
     type: DataTypes.STRING,
     allowNull: true,
   },
-  website: {
-    type: DataTypes.STRING,
-    allowNull: true,
-  },
   images: {
     type: DataTypes.TEXT("long"),
     allowNull: true,
@@ -149,7 +145,6 @@ Store.init({
   logo: { type: DataTypes.STRING, allowNull: true },
   services_provided_for: { type: DataTypes.JSON, allowNull: true },   // recommended
   languages: { type: DataTypes.JSON, allowNull: true },               // recommended
-  is_premium: { type: DataTypes.BOOLEAN, allowNull: true },
   referral_id: {
     type: DataTypes.STRING,
     allowNull: true
@@ -181,6 +176,22 @@ Store.init({
   working_days: { type: DataTypes.JSON, allowNull: true },
   amenities_other: { type: DataTypes.STRING(255), allowNull: true },
   notes: { type: DataTypes.TEXT, allowNull: true },
+  // Partner App V1 Workflows — Onboarding, KYC/Payout, Review & OTP retry
+  salon_phone: { type: DataTypes.STRING(20), allowNull: true },
+  whatsapp_alerts: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+  pan_number: { type: DataTypes.STRING(10), allowNull: true },
+  gstin: { type: DataTypes.STRING(15), allowNull: true },
+  payout_mode: { type: DataTypes.STRING(16), allowNull: true, defaultValue: 'bank' },
+  upi_id: { type: DataTypes.STRING(120), allowNull: true },
+  bank_doc_url: { type: DataTypes.STRING(500), allowNull: true },
+  bank_verified: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+  documents_checked: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+  rejection_reason: { type: DataTypes.TEXT, allowNull: true },
+  submitted_at: { type: DataTypes.DATE, allowNull: true },
+  approved_at: { type: DataTypes.DATE, allowNull: true },
+  partner_code: { type: DataTypes.STRING(24), allowNull: true },
+  otp_attempts: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+  shifts: { type: DataTypes.JSON, allowNull: true },
 }, {
   sequelize: connection,
   timestamps: true,

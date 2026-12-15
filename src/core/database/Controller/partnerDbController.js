@@ -191,6 +191,7 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
         {
           otp: 0,
           otpExpiration: data.expiry,
+          otp_attempts: 0,
         },
         {
           where: {
@@ -201,6 +202,35 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
     } catch (error) {
       console.log("🚀 ~ error:", error);
       throw Error.InternalError("cannot set expiry ");
+    }
+  },
+  updateWhatsAppPreference: async (storeId, phone, enabled) => {
+    try {
+      return await partnerDbController.Models.Store.update(
+        {
+          whatsapp_alerts: Boolean(enabled),
+          whatsapp_number: enabled ? phone : null,
+        },
+        { where: { id: storeId } },
+      );
+    } catch (error) {
+      console.log("🚀 ~ updateWhatsAppPreference error:", error);
+    }
+  },
+  incrementOtpAttempts: async (storeId) => {
+    try {
+      await partnerDbController.Models.Store.increment("otp_attempts", {
+        by: 1,
+        where: { id: storeId },
+      });
+      const updated = await partnerDbController.Models.Store.findByPk(storeId, {
+        attributes: ["id", "otp_attempts"],
+        raw: true,
+      });
+      return Number(updated?.otp_attempts || 0);
+    } catch (error) {
+      console.log("🚀 ~ incrementOtpAttempts error:", error);
+      return 1;
     }
   },
   createOTPLog: async (data) => {
@@ -223,9 +253,12 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
   createPartner: async (body) => {
     try {
       const tempEmail = `${body.phone}@temp.gloup.app`;
+      const whatsappEnabled = body.whatsapp_alerts !== false;
       return await partnerDbController.Models.Store.create({
         phone: body.phone,
         email: tempEmail,
+        whatsapp_alerts: whatsappEnabled,
+        whatsapp_number: whatsappEnabled ? body.phone : null,
         status: "active",
       });
     } catch (error) {
@@ -236,7 +269,7 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
   updateOTPExpiry: async (data) => {
     try {
       return await partnerDbController.Models.Store.update(
-        { otp: 0, optExpiration: 0 },
+        { otp: 0, otpExpiration: null, otp_attempts: 0 },
         { where: { id: data.id } },
         { plain: true, returning: true },
       );
@@ -4707,5 +4740,454 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
         partnerDbController.app.listWeeklyHolidays(storeId),
       ]);
       return { holidays, weekly, weekday_names: WEEKDAY_NAMES };
+    },
+
+    getOnboardingStateV2: async (storeId) => {
+      const [store, address, slots, weeklyRows, amenitiesMaster, storeAmenities, servicesCount] =
+        await Promise.all([
+          partnerDbController.Models.Store.findByPk(storeId, { raw: true }),
+          partnerDbController.Models.PartnerAddress.findOne({
+            where: { store_id: storeId },
+            raw: true,
+          }),
+          partnerDbController.Models.Slots.findAll({
+            where: { store_id: storeId, status: "active" },
+            raw: true,
+          }),
+          partnerDbController.Models.StoreWeeklyHolidays.findAll({
+            where: { store_id: storeId },
+            raw: true,
+          }),
+          partnerDbController.Models.Aminities.findAll({
+            attributes: ["id", "name", "icon"],
+            raw: true,
+          }),
+          partnerDbController.Models.StoreAminities.findAll({
+            where: { store_id: storeId },
+            raw: true,
+          }),
+          partnerDbController.Models.StoreServices.count({
+            where: { store_id: storeId, status: "active" },
+          }),
+        ]);
+
+      if (!store) {
+        throw Error.NotFound("Store not found");
+      }
+
+      const parseJson = (val, fallback) => {
+        if (val === null || val === undefined) return fallback;
+        if (typeof val === "string") {
+          try {
+            return JSON.parse(val);
+          } catch {
+            return fallback;
+          }
+        }
+        return val;
+      };
+
+      const images = parseJson(store.images, []);
+      const languages = parseJson(store.languages, []);
+      let shifts = parseJson(store.shifts, null);
+      if (!Array.isArray(shifts) || shifts.length === 0) {
+        const seen = new Map();
+        for (const s of slots) {
+          if (!s.from || !s.to) continue;
+          const from = String(s.from).slice(0, 5);
+          const to = String(s.to).slice(0, 5);
+          const key = `${from}-${to}`;
+          if (!seen.has(key)) {
+            seen.set(key, {
+              label: s.notes || (seen.size === 0 ? "Shift 1 · Morning" : `Shift ${seen.size + 1}`),
+              from,
+              to,
+            });
+          }
+        }
+        shifts = Array.from(seen.values());
+      }
+
+      const closedWeekdays = new Set(weeklyRows.map((w) => Number(w.weekday)));
+      const allWeekdays = [1, 2, 3, 4, 5, 6, 0];
+      const openDays = allWeekdays.filter((d) => !closedWeekdays.has(d));
+
+      const selectedAmenityIds = new Set(
+        storeAmenities.map((sa) => Number(sa.aminities_id)),
+      );
+      const parsedAmenityCol = parseJson(store.amenities, []);
+      if (Array.isArray(parsedAmenityCol)) {
+        for (const id of parsedAmenityCol) {
+          const num = Number(id);
+          if (!Number.isNaN(num) && num > 0) selectedAmenityIds.add(num);
+        }
+      }
+
+      const hasBasicDetails = Boolean(
+        store.name?.trim() &&
+          store.owner_name?.trim() &&
+          (store.salon_phone?.trim() || store.phone?.trim()),
+      );
+      const hasBusinessTeam = Boolean(
+        store.income?.trim() &&
+          Array.isArray(languages) &&
+          languages.length > 0 &&
+          Number(store.chair_count || 0) > 0,
+      );
+      const hasLocation = Boolean(
+        address &&
+          address.addressLine1?.trim() &&
+          address.city?.trim() &&
+          address.zipcode,
+      );
+      const photoCount = Array.isArray(images) ? images.length : 0;
+      const hasPhotos = photoCount >= 3;
+      const hasHoursShifts = openDays.length > 0 && shifts.length > 0;
+      const payoutMode = store.payout_mode || "bank";
+      const hasPayoutTarget =
+        payoutMode === "upi"
+          ? Boolean(store.upi_id?.trim())
+          : Boolean(store.account_number?.trim() && store.ifsc_code?.trim());
+      const hasKycBank = Boolean(store.pan_number?.trim() && hasPayoutTarget);
+
+      let onboardingStage = "profile";
+      if (
+        store.status === "terminated" ||
+        store.status === "inactive" ||
+        store.completion_status === "terminated"
+      ) {
+        onboardingStage = "blocked";
+      } else if (store.completion_status === "suspended") {
+        onboardingStage = "suspended";
+      } else if (store.completion_status === "completed") {
+        onboardingStage = "approved";
+      } else if (store.completion_status === "rejected") {
+        onboardingStage = "rejected";
+      } else if (store.submitted_at) {
+        onboardingStage = "under_review";
+      } else if (!store.store_type || !store.ownership_type) {
+        onboardingStage = "salon_type";
+      }
+
+      const partnerCode =
+        store.partner_code ||
+        (store.completion_status === "completed"
+          ? `GLP-${100000 + Number(store.id)}`
+          : null);
+
+      return {
+        store_id: store.id,
+        partner_code: partnerCode,
+        completion_status: store.completion_status || "pending",
+        status: store.status || "active",
+        onboarding_stage: onboardingStage,
+        submitted_at: store.submitted_at || null,
+        approved_at: store.approved_at || null,
+        rejection_reason: store.rejection_reason || null,
+        store_type: store.store_type || null,
+        ownership_type: store.ownership_type || null,
+        name: store.name || "",
+        owner_name: store.owner_name || "",
+        salon_phone: store.salon_phone || "",
+        owner_phone: store.phone || "",
+        whatsapp_alerts: Boolean(store.whatsapp_alerts),
+        income: store.income || "",
+        languages,
+        chair_count: Number(store.chair_count || 1),
+        employee_count: Number(store.employee_count || 0),
+        address: address
+          ? {
+              addressLine1: address.addressLine1 || "",
+              area: address.area || "",
+              city: address.city || "",
+              pincode: address.zipcode ? String(address.zipcode) : "",
+              state: address.state || "",
+              district: address.district || "",
+              latitude: address.latitude ? Number(address.latitude) : null,
+              longitude: address.longitude ? Number(address.longitude) : null,
+            }
+          : null,
+        logo: store.logo || null,
+        images: Array.isArray(images) ? images : [],
+        about: store.about || store.description || "",
+        selected_amenity_ids: Array.from(selectedAmenityIds),
+        amenities_master: amenitiesMaster,
+        open_days: openDays,
+        shifts,
+        pan_number: store.pan_number || "",
+        gstin: store.gstin || "",
+        payout_mode: payoutMode,
+        bank_account_holder: store.bank_account_holder || store.owner_name || "",
+        account_number: store.account_number || "",
+        ifsc_code: store.ifsc_code || "",
+        upi_id: store.upi_id || "",
+        bank_doc_url: store.bank_doc_url || null,
+        services_count: Number(servicesCount || 0),
+        checklist: {
+          basic_details: hasBasicDetails,
+          business_team: hasBusinessTeam,
+          location: hasLocation,
+          photos: hasPhotos,
+          photo_count: photoCount,
+          hours_shifts: hasHoursShifts,
+          kyc_bank: hasKycBank,
+          services_min_3: Number(servicesCount || 0) >= 3,
+        },
+        review_timeline: {
+          submitted: Boolean(store.submitted_at),
+          documents_checked: Boolean(store.documents_checked || store.completion_status === "completed"),
+          bank_verified: Boolean(store.bank_verified || store.completion_status === "completed"),
+          live: store.completion_status === "completed",
+        },
+      };
+    },
+
+    saveOnboardingDraftV2: async (storeId, body = {}) => {
+      const t = await partnerDbController.connection.transaction();
+      try {
+        const store = await partnerDbController.Models.Store.findByPk(storeId, {
+          transaction: t,
+        });
+        if (!store) {
+          throw Error.NotFound("Store not found");
+        }
+
+        const updates = {};
+        if (body.store_type !== undefined) updates.store_type = body.store_type;
+        if (body.ownership_type !== undefined) updates.ownership_type = body.ownership_type;
+        if (body.name !== undefined) updates.name = String(body.name).trim();
+        if (body.owner_name !== undefined) updates.owner_name = String(body.owner_name).trim();
+        if (body.salon_phone !== undefined) updates.salon_phone = String(body.salon_phone).trim();
+        if (body.whatsapp_alerts !== undefined) {
+          updates.whatsapp_alerts = Boolean(body.whatsapp_alerts);
+          updates.whatsapp_number = body.whatsapp_alerts ? store.phone : null;
+        }
+        if (body.income !== undefined) updates.income = body.income;
+        if (body.languages !== undefined) updates.languages = body.languages;
+        if (body.chair_count !== undefined) {
+          updates.chair_count = Math.max(1, parseInt(body.chair_count, 10) || 1);
+        }
+        if (body.employee_count !== undefined) {
+          const emp = Math.max(0, parseInt(body.employee_count, 10) || 0);
+          updates.employee_count = emp;
+          updates.team_size = String(emp);
+        }
+        if (body.about !== undefined) {
+          updates.about = body.about;
+          updates.description = body.about;
+        }
+        if (body.logo !== undefined) updates.logo = body.logo;
+        if (body.images !== undefined && Array.isArray(body.images)) {
+          updates.images = JSON.stringify(body.images);
+          if (body.images.length > 0 && !store.salon_image) {
+            updates.salon_image = body.images[0];
+          }
+        }
+        if (body.pan_number !== undefined) {
+          updates.pan_number = String(body.pan_number).trim().toUpperCase();
+        }
+        if (body.gstin !== undefined) {
+          updates.gstin = body.gstin ? String(body.gstin).trim().toUpperCase() : null;
+        }
+        if (body.payout_mode !== undefined) {
+          updates.payout_mode = body.payout_mode === "upi" ? "upi" : "bank";
+        }
+        if (body.bank_account_holder !== undefined) {
+          updates.bank_account_holder = String(body.bank_account_holder).trim();
+        }
+        if (body.account_number !== undefined) {
+          updates.account_number = String(body.account_number).trim();
+        }
+        if (body.ifsc_code !== undefined) {
+          updates.ifsc_code = String(body.ifsc_code).trim().toUpperCase();
+        }
+        if (body.upi_id !== undefined) {
+          updates.upi_id = body.upi_id ? String(body.upi_id).trim() : null;
+        }
+        if (body.bank_doc_url !== undefined) {
+          updates.bank_doc_url = body.bank_doc_url || null;
+          if (body.bank_doc_url) {
+            updates.docs = JSON.stringify([body.bank_doc_url]);
+          }
+        }
+        if (body.shifts !== undefined && Array.isArray(body.shifts)) {
+          updates.shifts = body.shifts;
+        }
+
+        // Address upsert
+        if (body.address && typeof body.address === "object") {
+          const addr = body.address;
+          const lat = parseFloat(addr.latitude);
+          const lng = parseFloat(addr.longitude);
+          const hasCoords = Number.isFinite(lat) && Number.isFinite(lng);
+          const addressData = {
+            addressLine1: String(addr.addressLine1 || "").trim(),
+            area: String(addr.area || addr.city || "").trim(),
+            city: String(addr.city || "").trim(),
+            state: addr.state ? String(addr.state).trim() : null,
+            district: addr.district ? String(addr.district).trim() : null,
+            zipcode: addr.pincode ? parseInt(String(addr.pincode).replace(/\D/g, ""), 10) || null : null,
+            latitude: hasCoords ? String(lat) : null,
+            longitude: hasCoords ? String(lng) : null,
+            location: {
+              type: "Point",
+              coordinates: [hasCoords ? lng : 0, hasCoords ? lat : 0],
+            },
+            status: "active",
+          };
+
+          if (store.address_id) {
+            await partnerDbController.Models.PartnerAddress.update(addressData, {
+              where: { id: store.address_id },
+              transaction: t,
+            });
+          } else {
+            const createdAddr = await partnerDbController.Models.PartnerAddress.create(
+              { ...addressData, store_id: storeId },
+              { transaction: t },
+            );
+            updates.address_id = createdAddr.id;
+          }
+        }
+
+        // Amenities sync
+        if (Array.isArray(body.amenity_ids)) {
+          const ids = body.amenity_ids
+            .map((x) => parseInt(x, 10))
+            .filter((n) => Number.isFinite(n) && n > 0);
+          await partnerDbController.Models.StoreAminities.destroy({
+            where: { store_id: storeId },
+            transaction: t,
+          });
+          if (ids.length > 0) {
+            await partnerDbController.Models.StoreAminities.bulkCreate(
+              ids.map((id) => ({
+                store_id: storeId,
+                aminities_id: id,
+                status: "active",
+              })),
+              { transaction: t },
+            );
+          }
+        }
+
+        // Weekly closed days + shifts -> Slots sync
+        if (Array.isArray(body.open_days)) {
+          const openSet = new Set(body.open_days.map((d) => Number(d)).filter((d) => d >= 0 && d <= 6));
+          const closedDays = [0, 1, 2, 3, 4, 5, 6].filter((d) => !openSet.has(d));
+          await partnerDbController.Models.StoreWeeklyHolidays.destroy({
+            where: { store_id: storeId },
+            transaction: t,
+          });
+          if (closedDays.length > 0) {
+            const now = new Date();
+            await partnerDbController.Models.StoreWeeklyHolidays.bulkCreate(
+              closedDays.map((weekday) => ({
+                store_id: storeId,
+                weekday,
+                reason: "Weekly off",
+                created_at: now,
+                updated_at: now,
+              })),
+              { transaction: t },
+            );
+          }
+        }
+
+        if (Array.isArray(body.shifts) || Array.isArray(body.open_days)) {
+          const effectiveShifts = Array.isArray(body.shifts)
+            ? body.shifts
+            : Array.isArray(store.shifts)
+              ? store.shifts
+              : [];
+          const weeklyRows = Array.isArray(body.open_days)
+            ? null
+            : await partnerDbController.Models.StoreWeeklyHolidays.findAll({
+                where: { store_id: storeId },
+                transaction: t,
+                raw: true,
+              });
+          const openSet = Array.isArray(body.open_days)
+            ? new Set(body.open_days.map((d) => Number(d)))
+            : new Set(
+                [0, 1, 2, 3, 4, 5, 6].filter(
+                  (d) => !weeklyRows.some((w) => Number(w.weekday) === d),
+                ),
+              );
+
+          if (effectiveShifts.length > 0) {
+            await partnerDbController.Models.Slots.update(
+              { status: "inactive" },
+              { where: { store_id: storeId }, transaction: t },
+            );
+            const slotRows = [];
+            for (const dayIdx of openSet) {
+              const dayName = WEEKDAY_NAMES[dayIdx];
+              if (!dayName) continue;
+              for (const shift of effectiveShifts) {
+                if (!shift?.from || !shift?.to) continue;
+                slotRows.push({
+                  store_id: storeId,
+                  day: dayName,
+                  from: String(shift.from).length === 5 ? `${shift.from}:00` : shift.from,
+                  to: String(shift.to).length === 5 ? `${shift.to}:00` : shift.to,
+                  notes: shift.label || "",
+                  status: "active",
+                });
+              }
+            }
+            if (slotRows.length > 0) {
+              await partnerDbController.Models.Slots.bulkCreate(slotRows, {
+                transaction: t,
+              });
+            }
+          }
+        }
+
+        if (Object.keys(updates).length > 0) {
+          await partnerDbController.Models.Store.update(updates, {
+            where: { id: storeId },
+            transaction: t,
+          });
+        }
+
+        await t.commit();
+        return await partnerDbController.app.getOnboardingStateV2(storeId);
+      } catch (error) {
+        await t.rollback();
+        if (error.status) throw error;
+        console.error("❌ [DB] saveOnboardingDraftV2 error:", error);
+        throw Error.SomethingWentWrong(error.message || "Failed to save onboarding draft");
+      }
+    },
+
+    submitOnboardingV2: async (storeId) => {
+      const state = await partnerDbController.app.getOnboardingStateV2(storeId);
+      const { checklist } = state;
+      const missing = [];
+      if (!state.store_type || !state.ownership_type) missing.push("Salon type");
+      if (!checklist.basic_details) missing.push("Basic details");
+      if (!checklist.business_team) missing.push("Business & team");
+      if (!checklist.location) missing.push("Location");
+      if (!checklist.photos) missing.push("At least 3 salon photos");
+      if (!checklist.hours_shifts) missing.push("Hours & shifts");
+      if (!checklist.kyc_bank) missing.push("KYC & bank");
+
+      if (missing.length > 0) {
+        throw Error.BadRequest(`Please complete: ${missing.join(", ")}`);
+      }
+
+      const partnerCode = state.partner_code || `GLP-${100000 + Number(storeId)}`;
+      await partnerDbController.Models.Store.update(
+        {
+          submitted_at: state.submitted_at || new Date(),
+          completion_status: "pending",
+          rejection_reason: null,
+          partner_code: partnerCode,
+        },
+        { where: { id: storeId } },
+      );
+
+      return await partnerDbController.app.getOnboardingStateV2(storeId);
     },
   }));

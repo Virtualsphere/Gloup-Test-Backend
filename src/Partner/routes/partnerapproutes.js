@@ -96,6 +96,11 @@ import {
   removeWeeklyHoliday,
   downloadDailyInvoice,
   downloadMonthlyInvoice,
+  getOnboardingStateV2,
+  saveOnboardingDraftV2,
+  uploadOnboardingMediaV2,
+  submitOnboardingV2,
+  lookupIfscV2,
 } from "../controller/partnerappcontroller.js";
 import { approutes } from "../../User/routes/userapproutes.js";
 import { partnerDbController } from "../../core/database/Controller/partnerDbController.js";
@@ -227,9 +232,9 @@ appRoutes.post("/getbanner", getbanner);
 appRoutes.get("/banner-with-color", getBannerWithColor);
 appRoutes.post("/gethirestudents", partnerauthenticate, gethirestudents);
 appRoutes.post("/createhirestudent", partnerauthenticate, createhirestudent);
-appRoutes.post("/getDashboardData", getDashboardData);
+appRoutes.post("/getDashboardData", partnerauthenticate, getDashboardData);
 // New route for today's bookings
-appRoutes.post("/today-bookings", getTodayBookings);
+appRoutes.post("/today-bookings", partnerauthenticate, getTodayBookings);
 // New route for bookings with filters
 appRoutes.get("/getbookings", partnerauthenticate, getBookings);
 appRoutes.patch("/cancel-booking", partnerauthenticate, cancelBooking);
@@ -345,3 +350,15 @@ appRoutes.delete("/v2/holidays/weekly", partnerauthenticate, removeWeeklyHoliday
 // Booking invoice PDFs for the logged-in store (daily by date / monthly by month)
 appRoutes.post("/v2/invoice/daily", partnerauthenticate, downloadDailyInvoice);
 appRoutes.post("/v2/invoice/monthly", partnerauthenticate, downloadMonthlyInvoice);
+
+// Partner V1 Workflows — Onboarding draft, media upload, submit & IFSC lookup
+appRoutes.get("/v2/onboarding-state", partnerauthenticate, getOnboardingStateV2);
+appRoutes.patch("/v2/onboarding-draft", partnerauthenticate, saveOnboardingDraftV2);
+appRoutes.post(
+  "/v2/upload-media",
+  partnerauthenticate,
+  S3upload.single("file"),
+  uploadOnboardingMediaV2,
+);
+appRoutes.post("/v2/onboarding-submit", partnerauthenticate, submitOnboardingV2);
+appRoutes.get("/v2/ifsc/:code", partnerauthenticate, lookupIfscV2);

@@ -77,6 +77,44 @@ export const otp_verify = async (req, res) => {
     });
 }
 
+export const retry_otp = async (req, res) => {
+  partnerauthmiddleware.auth.retry_otp(req)
+    .then((data) => {
+      const response = ApplicationResult.forCreated();
+      var statuscode = 0;
+      ApplicationResponse.success(
+        response,
+        null,
+        (response) => (statuscode = response.status)
+      );
+      res.json({ status: statuscode, data: data });
+    })
+    .catch((error) => {
+      ApplicationResponse.error(error, null, (response) => {
+        res.status(response.status).json(response);
+      });
+    });
+};
+
+export const get_session = async (req, res) => {
+  partnerauthmiddleware.auth.getSession(req)
+    .then((data) => {
+      const response = ApplicationResult.forCreated();
+      var statuscode = 0;
+      ApplicationResponse.success(
+        response,
+        null,
+        (response) => (statuscode = response.status)
+      );
+      res.json({ status: statuscode, data: data });
+    })
+    .catch((error) => {
+      ApplicationResponse.error(error, null, (response) => {
+        res.status(response.status).json(response);
+      });
+    });
+};
+
 export const partnerauthenticate = async (req, res, next) => {
   partnerauthmiddleware.auth.verifypartner(req)
     .then((data) => {

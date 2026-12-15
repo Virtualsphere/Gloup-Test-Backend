@@ -3455,4 +3455,77 @@ partnerappmiddleware.addstore = {
       );
     }
   },
+
+  getOnboardingStateV2: async ({ user }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    return await partnerDbController.app.getOnboardingStateV2(user.id);
+  },
+
+  saveOnboardingDraftV2: async ({ user, body }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    return await partnerDbController.app.saveOnboardingDraftV2(user.id, body || {});
+  },
+
+  uploadOnboardingMediaV2: async ({ user, body, file, files }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    const kind = String(body?.kind || "photo").toLowerCase();
+    const folder =
+      kind === "logo"
+        ? `store/${user.id}/logo`
+        : kind === "bank_doc"
+          ? `store/${user.id}/docs`
+          : `store/${user.id}/images`;
+
+    const allFiles = [];
+    if (file) allFiles.push(file);
+    if (Array.isArray(files)) allFiles.push(...files);
+
+    if (allFiles.length === 0) {
+      throw Error.BadRequest("Please attach an image file");
+    }
+
+    const uploaded = await Promise.all(
+      allFiles.map((item) => uploadToS3(item, folder).then((res) => res.url)),
+    );
+
+    return {
+      url: uploaded[0],
+      urls: uploaded,
+      kind,
+    };
+  },
+
+  submitOnboardingV2: async ({ user }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    return await partnerDbController.app.submitOnboardingV2(user.id);
+  },
+
+  lookupIfscV2: async ({ code }) => {
+    const ifsc = String(code || "").trim().toUpperCase();
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
+      throw Error.BadRequest("Enter a valid 11-character IFSC code");
+    }
+    try {
+      const response = await fetch(`https://ifsc.razorpay.com/${ifsc}`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (response.status === 404) {
+        throw Error.NotFound("IFSC code not found");
+      }
+      if (!response.ok) {
+        throw Error.SomethingWentWrong("Unable to verify IFSC right now");
+      }
+      const data = await response.json();
+      return {
+        ifsc: data.IFSC || ifsc,
+        bank: data.BANK || "",
+        branch: data.BRANCH || "",
+        city: data.CITY || "",
+        state: data.STATE || "",
+      };
+    } catch (error) {
+      if (error.status) throw error;
+      throw Error.SomethingWentWrong("Unable to verify IFSC right now");
+    }
+  },
 };
