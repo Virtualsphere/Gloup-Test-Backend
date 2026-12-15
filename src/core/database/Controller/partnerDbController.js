@@ -5275,13 +5275,23 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
         return `${h12}:${String(m).padStart(2, "0")} ${suffix}`;
       };
 
-      const closureReason = await findClosureReason(storeId, todayIst);
+      const closureInfo = await partnerDbController.app.getStoreClosureForDate(
+        storeId,
+        todayIst,
+      );
+      const effectiveShifts =
+        Array.isArray(onboarding.shifts) && onboarding.shifts.length > 0
+          ? onboarding.shifts
+          : Array.isArray(store.shifts)
+            ? store.shifts
+            : [];
       let todayHoursLabel = "9:00 AM – 8:00 PM";
-      if (closureReason) {
-        todayHoursLabel = `Closed today · ${closureReason}`;
-      } else if (Array.isArray(store.shifts) && store.shifts.length > 0) {
-        const firstShift = store.shifts[0];
-        const lastShift = store.shifts[store.shifts.length - 1];
+      if (closureInfo) {
+        const reasonText = closureInfo.reason ? String(closureInfo.reason) : "Holiday";
+        todayHoursLabel = `Closed today · ${reasonText}`;
+      } else if (effectiveShifts.length > 0) {
+        const firstShift = effectiveShifts[0];
+        const lastShift = effectiveShifts[effectiveShifts.length - 1];
         if (firstShift?.from && lastShift?.to) {
           todayHoursLabel = `${formatTime12(firstShift.from)} – ${formatTime12(lastShift.to)}`;
         }
@@ -5484,7 +5494,7 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
         owner_name: (store.owner_name || "").trim() || salonName,
         salon_name: salonName,
         partner_code: onboarding.partner_code || `GLP-${100000 + Number(store.id)}`,
-        is_open: Boolean(store.is_online !== false && !closureReason),
+        is_open: Boolean(store.is_online !== false && !closureInfo),
         is_online: store.is_online !== false,
         today_hours_label: todayHoursLabel,
         unread_alerts_count: Number(unreadAlertsCount || 0),
