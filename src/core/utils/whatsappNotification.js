@@ -2,6 +2,7 @@ import axios from "axios";
 import dotenv from "dotenv";
 import { connection } from "../database/connection.js";
 import { Sequelize } from "sequelize";
+import { sendPartnerBookingSMS, sendUserBookingSMS, sendUserCancelledSMS, sendUserRefundSMS, sendUserRefundCreditedSMS, sendUserRefundWalletSMS } from "./smsNotification.js";
 dotenv.config();
 
 const MSG91_BASE_URL = "https://api.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/";
@@ -214,7 +215,8 @@ async function sendPartnerBookingWhatsApp(data) {
 }
 
 /**
- * Single entry point: fetches booking data once, sends both WhatsApp messages.
+ * Single entry point: fetches booking data once, sends both WhatsApp messages
+ * and both SMS.
  * Call this alongside sendBookingConfirmedNotifications() after a payment succeeds.
  */
 export async function sendBookingConfirmedWhatsApp(appointmentId) {
@@ -225,9 +227,13 @@ export async function sendBookingConfirmedWhatsApp(appointmentId) {
       return;
     }
 
+    // Customer and partner also get the same details by SMS. Every sender
+    // here catches its own errors, so one failing never stops the others.
     await Promise.all([
       sendUserBookingWhatsApp(data),
       sendPartnerBookingWhatsApp(data),
+      sendUserBookingSMS(data),
+      sendPartnerBookingSMS(data),
     ]);
   } catch (error) {
     console.error("[WhatsApp] sendBookingConfirmedWhatsApp error:", error);
@@ -333,7 +339,7 @@ async function sendUserRefundWalletWhatsApp(data, refundAmount, walletBalance) {
 }
 
 /**
- * Fetches booking data and sends the "booking cancelled" WhatsApp message to the customer.
+ * Fetches booking data and sends the "booking cancelled" WhatsApp message (and SMS) to the customer.
  * Call after a booking is cancelled (admin, partner, store holiday) or a refund is rejected.
  * Returns true only when MSG91 accepted the message, so callers that retry
  * (CronHelper.scheduleCancelledBookingNotify) know whether to mark it sent.
@@ -345,8 +351,10 @@ export async function sendBookingCancelledWhatsApp(appointmentId) {
       console.warn(`[WhatsApp] No booking data found for appointment ${appointmentId}, skipping`);
       return false;
     }
-    const result = await sendUserCancelledWhatsApp(data);
-    return result != null;
+    // The SMS goes once per booking even when this is retried; the return
+    // value is about the WhatsApp only, so the cron's retry is unchanged.
+    const [result] = await Promise.all([sendUserCancelledWhatsApp(data), sendUserCancelledSMS(data)]);
+    return result !== null && result !== undefined;
   } catch (error) {
     console.error("[WhatsApp] sendBookingCancelledWhatsApp error:", error);
     // Swallow — never let WhatsApp failures break the cancel/refund flow
@@ -367,7 +375,11 @@ export async function sendBookingRefundWhatsApp(appointmentId, refundAmount) {
       console.warn(`[WhatsApp] No booking data found for appointment ${appointmentId}, skipping`);
       return false;
     }
-    const result = await sendUserRefundWhatsApp(data, refundAmount);
+    // The SMS goes beside it; the return value is about the WhatsApp only.
+    const [result] = await Promise.all([
+      sendUserRefundWhatsApp(data, refundAmount),
+      sendUserRefundSMS(data, refundAmount),
+    ]);
     return result !== null && result !== undefined;
   } catch (error) {
     console.error("[WhatsApp] sendBookingRefundWhatsApp error:", error);
@@ -388,7 +400,11 @@ export async function sendBookingRefundCreditedWhatsApp(appointmentId, refundAmo
       console.warn(`[WhatsApp] No booking data found for appointment ${appointmentId}, skipping`);
       return false;
     }
-    const result = await sendUserRefundCreditedWhatsApp(data, refundAmount, refundReference);
+    // The SMS goes beside it; the return value is about the WhatsApp only.
+    const [result] = await Promise.all([
+      sendUserRefundCreditedWhatsApp(data, refundAmount, refundReference),
+      sendUserRefundCreditedSMS(data, refundAmount, refundReference),
+    ]);
     return result !== null && result !== undefined;
   } catch (error) {
     console.error("[WhatsApp] sendBookingRefundCreditedWhatsApp error:", error);
@@ -409,7 +425,11 @@ export async function sendBookingRefundWalletWhatsApp(appointmentId, refundAmoun
       console.warn(`[WhatsApp] No booking data found for appointment ${appointmentId}, skipping`);
       return false;
     }
-    const result = await sendUserRefundWalletWhatsApp(data, refundAmount, walletBalance);
+    // The SMS goes beside it; the return value is about the WhatsApp only.
+    const [result] = await Promise.all([
+      sendUserRefundWalletWhatsApp(data, refundAmount, walletBalance),
+      sendUserRefundWalletSMS(data, refundAmount, walletBalance),
+    ]);
     return result !== null && result !== undefined;
   } catch (error) {
     console.error("[WhatsApp] sendBookingRefundWalletWhatsApp error:", error);
