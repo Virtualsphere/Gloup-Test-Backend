@@ -4850,7 +4850,30 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
           : Boolean(store.account_number?.trim() && store.ifsc_code?.trim());
       const hasKycBank = Boolean(store.pan_number?.trim() && hasPayoutTarget);
 
-      let onboardingStage = "profile";
+      const hasSalonType = Boolean(store.store_type && store.ownership_type);
+      const missingSections = [];
+      if (!hasSalonType) missingSections.push("salon_type");
+      if (!hasBasicDetails) missingSections.push("basic_details");
+      if (!hasBusinessTeam) missingSections.push("business_team");
+      if (!hasLocation) missingSections.push("location");
+      if (!hasPhotos) missingSections.push("photos");
+      if (!hasHoursShifts) missingSections.push("hours_shifts");
+      if (!hasKycBank) missingSections.push("kyc_bank");
+
+      const stepMap = {
+        basic_details: 0,
+        business_team: 1,
+        location: 2,
+        photos: 3,
+        hours_shifts: 4,
+        kyc_bank: 5,
+      };
+      const firstMissingKey = missingSections.find((key) => key !== "salon_type");
+      const firstMissingStep =
+        firstMissingKey !== undefined ? stepMap[firstMissingKey] : null;
+      const isProfileComplete = missingSections.length === 0;
+
+      let onboardingStage;
       if (
         store.status === "terminated" ||
         store.status === "inactive" ||
@@ -4859,14 +4882,18 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
         onboardingStage = "blocked";
       } else if (store.completion_status === "suspended") {
         onboardingStage = "suspended";
+      } else if (!hasSalonType) {
+        onboardingStage = "salon_type";
+      } else if (!isProfileComplete) {
+        onboardingStage = "profile";
       } else if (store.completion_status === "completed") {
         onboardingStage = "approved";
       } else if (store.completion_status === "rejected") {
         onboardingStage = "rejected";
       } else if (store.submitted_at) {
         onboardingStage = "under_review";
-      } else if (!store.store_type || !store.ownership_type) {
-        onboardingStage = "salon_type";
+      } else {
+        onboardingStage = "preview";
       }
 
       const partnerCode =
@@ -4881,6 +4908,9 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
         completion_status: store.completion_status || "pending",
         status: store.status || "active",
         onboarding_stage: onboardingStage,
+        missing_sections: missingSections,
+        first_missing_step: firstMissingStep,
+        is_profile_complete: isProfileComplete,
         submitted_at: store.submitted_at || null,
         approved_at: store.approved_at || null,
         rejection_reason: store.rejection_reason || null,
@@ -5178,10 +5208,12 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
       }
 
       const partnerCode = state.partner_code || `GLP-${100000 + Number(storeId)}`;
+      const nextCompletionStatus =
+        state.completion_status === "completed" ? "completed" : "pending";
       await partnerDbController.Models.Store.update(
         {
           submitted_at: state.submitted_at || new Date(),
-          completion_status: "pending",
+          completion_status: nextCompletionStatus,
           rejection_reason: null,
           partner_code: partnerCode,
         },

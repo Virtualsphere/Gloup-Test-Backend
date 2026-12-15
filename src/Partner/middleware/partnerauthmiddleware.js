@@ -190,7 +190,10 @@ partnerauthmiddleware.auth = {
             const addSession = await partnerDbController.auth.createSession(encryptedToken, device, userFound.id);
 
             if (addSession) {
-              const partnerCode = buildPartnerCode(userFound);
+              const onboarding = await partnerDbController.app.getOnboardingStateV2(userFound.id);
+              const partnerCode =
+                onboarding.partner_code ||
+                (userFound.completion_status === "completed" ? buildPartnerCode(userFound) : null);
               if (userFound.completion_status === "completed" && !userFound.partner_code && partnerCode) {
                 await partnerDbController.Models.Store.update(
                   { partner_code: partnerCode },
@@ -200,16 +203,19 @@ partnerauthmiddleware.auth = {
               return {
                 token: encryptedToken,
                 store_id: userFound.id,
-                name: userFound.name,
+                name: onboarding.name || userFound.name,
                 phone: userFound.phone,
                 isRegister,
-                completion_status: userFound.completion_status || "pending",
-                status: userFound.status || "active",
-                submitted_at: userFound.submitted_at || null,
-                approved_at: userFound.approved_at || null,
-                partner_code: userFound.completion_status === "completed" ? partnerCode : null,
-                onboarding_stage: resolveOnboardingStage(userFound),
-                rejection_reason: userFound.rejection_reason || null,
+                completion_status: onboarding.completion_status || "pending",
+                status: onboarding.status || "active",
+                submitted_at: onboarding.submitted_at || null,
+                approved_at: onboarding.approved_at || null,
+                partner_code: partnerCode,
+                onboarding_stage: onboarding.onboarding_stage,
+                missing_sections: onboarding.missing_sections,
+                first_missing_step: onboarding.first_missing_step,
+                is_profile_complete: onboarding.is_profile_complete,
+                rejection_reason: onboarding.rejection_reason || null,
               };
             } else {
               throw Error.SomethingWentWrong("Session creation failed");
@@ -239,18 +245,24 @@ partnerauthmiddleware.auth = {
     if (!user?.id) {
       throw Error.AuthenticationFailed();
     }
-    const partnerCode = buildPartnerCode(user);
+    const onboarding = await partnerDbController.app.getOnboardingStateV2(user.id);
+    const partnerCode =
+      onboarding.partner_code ||
+      (user.completion_status === "completed" ? buildPartnerCode(user) : null);
     return {
       store_id: user.id,
-      name: user.name || null,
+      name: onboarding.name || user.name || null,
       phone: user.phone || null,
-      completion_status: user.completion_status || "pending",
-      status: user.status || "active",
-      submitted_at: user.submitted_at || null,
-      approved_at: user.approved_at || null,
-      partner_code: user.completion_status === "completed" ? partnerCode : null,
-      onboarding_stage: resolveOnboardingStage(user),
-      rejection_reason: user.rejection_reason || null,
+      completion_status: onboarding.completion_status || "pending",
+      status: onboarding.status || "active",
+      submitted_at: onboarding.submitted_at || null,
+      approved_at: onboarding.approved_at || null,
+      partner_code: partnerCode,
+      onboarding_stage: onboarding.onboarding_stage,
+      missing_sections: onboarding.missing_sections,
+      first_missing_step: onboarding.first_missing_step,
+      is_profile_complete: onboarding.is_profile_complete,
+      rejection_reason: onboarding.rejection_reason || null,
     };
   },
 
