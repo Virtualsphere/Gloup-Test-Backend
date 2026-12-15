@@ -2627,6 +2627,9 @@ WHERE S.status = 'active'
       PA.area,
       PA.zipcode,
 
+      SL.nextSlotToday,
+      SL.nextSlotTomorrow,
+
       0 AS isFavorite
 
   FROM Store S
@@ -2689,6 +2692,28 @@ WHERE S.status = 'active'
       JOIN Languages l ON l.id = sl.language_id AND l.status = 'active'
       GROUP BY sl.store_id
   ) L ON L.store_id = S.id
+
+  LEFT JOIN (
+      SELECT sl.store_id,
+             TIME_FORMAT(
+               MIN(CASE
+                 WHEN LOWER(sl.day) = LOWER(DAYNAME(CONVERT_TZ(NOW(), '+00:00', '+05:30')))
+                  AND sl.\`from\` >= TIME(CONVERT_TZ(NOW(), '+00:00', '+05:30'))
+                 THEN sl.\`from\`
+               END),
+               '%l:%i %p'
+             ) AS nextSlotToday,
+             TIME_FORMAT(
+               MIN(CASE
+                 WHEN LOWER(sl.day) = LOWER(DAYNAME(DATE_ADD(CONVERT_TZ(NOW(), '+00:00', '+05:30'), INTERVAL 1 DAY)))
+                 THEN sl.\`from\`
+               END),
+               '%l:%i %p'
+             ) AS nextSlotTomorrow
+      FROM Slots sl
+      WHERE sl.status = 'active'
+      GROUP BY sl.store_id
+  ) SL ON SL.store_id = S.id
 
   WHERE 
       S.status = 'active'
@@ -3839,10 +3864,12 @@ END AS distance
       customOrder = `
         CASE
           WHEN ranked.search_category = 'Hair cut -M' THEN 1
-          WHEN ranked.search_category = 'Shave -M' THEN 2
-          WHEN ranked.search_category = 'Trim -M' THEN 3
-          WHEN ranked.search_category = 'De-tan -M' THEN 4
-          WHEN ranked.search_category = 'Bleach -M' THEN 5
+          WHEN ranked.search_category = 'Head massage -M' THEN 2
+          WHEN ranked.search_category = 'Cleanup -M' THEN 3
+          WHEN ranked.search_category = 'Shave -M' THEN 4
+          WHEN ranked.search_category = 'Trim -M' THEN 5
+          WHEN ranked.search_category = 'De-tan -M' THEN 6
+          WHEN ranked.search_category = 'Bleach -M' THEN 7
           ELSE 999
         END
       `;
@@ -3854,8 +3881,9 @@ END AS distance
           WHEN ranked.search_category = 'Eye Brow -F' THEN 1
           WHEN ranked.search_category = 'Facial -F' THEN 2
           WHEN ranked.search_category = 'Clean-Up -F' THEN 3
-          WHEN ranked.search_category = 'Hair Cut V -F' THEN 4
-          WHEN ranked.search_category = 'Hair Cut U -F' THEN 5
+          WHEN ranked.search_category = 'Head massage -F' THEN 4
+          WHEN ranked.search_category = 'Hair Cut V -F' THEN 5
+          WHEN ranked.search_category = 'Hair Cut U -F' THEN 6
           ELSE 999
         END
       `;
@@ -3868,7 +3896,10 @@ END AS distance
         ranked.search_category,
         ranked.discounted_amount,
         ranked.amount,
-        CONCAT('https://storage.googleapis.com/gloup-images/', ranked.imageKey) AS image
+        CASE
+          WHEN ranked.imageKey LIKE 'http%' THEN ranked.imageKey
+          ELSE CONCAT('https://storage.googleapis.com/gloup-images/', ranked.imageKey)
+        END AS image
 
       FROM (
         SELECT

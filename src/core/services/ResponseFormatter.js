@@ -739,6 +739,12 @@ export function formatNearbyStores(stores = [], pricingCtx = null) {
       isFavorite: !!store.isFavorite,
       serviceName: store.serviceName || null,
       servicePrice: resolvedPrice,
+      salontype: store.store_type || null,
+      nextSlot: store.nextSlotToday && String(store.nextSlotToday).trim()
+        ? `today, ${String(store.nextSlotToday).trim()}`
+        : (store.nextSlotTomorrow && String(store.nextSlotTomorrow).trim()
+            ? `tomorrow, ${String(store.nextSlotTomorrow).trim()}`
+            : null),
       dynamicServices,
       offerBadge: buildOfferBadge(store.servicesList, pricingCtx),
       address,
