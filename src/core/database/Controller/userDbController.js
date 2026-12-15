@@ -20,6 +20,7 @@ import {
   weekdayName,
 } from "../../utils/storeHolidays.js";
 import { resolveDiscountedAmount, getActiveCategoryDiscountsMap } from "../../utils/servicePricing.js";
+import { escapeLikePattern } from "../../utils/sqlAndCouponHelpers.js";
 import { resolveClientPlatform } from "../../utils/appUsageTracker.js";
 import { syncUserLoyaltyStatus } from "../../services/loyalty.js";
 import { SLOT_OCCUPANCY_SQL, SLOT_OCCUPANCY_SQL_ALIASED } from "../../services/slotOccupancy.js";
@@ -625,18 +626,23 @@ userDbController.app = {
   },
   validatecoupon: async (data, id) => {
     try {
+      const code = String(data?.code || "").trim();
+      if (!code) {
+        throw Error.BadRequest("Coupon code is required");
+      }
       const coupon = await userDbController.Models.Coupons.findOne({
         where: {
-          code: data.code,
+          code,
           status: "active",
         }
-      })
+      });
 
       if (!coupon) {
         throw Error.BadRequest(`Invalid or inactive coupon code: ${code}`);
       }
       return coupon;
     } catch (error) {
+      if (error?.status) throw error;
       throw Error.SomethingWentWrong();
     }
   },
@@ -647,13 +653,14 @@ userDbController.app = {
           id: data,
           status: "active",
         }
-      })
+      });
 
       if (!coupon) {
-        throw Error.BadRequest(`Invalid or inactive coupon code: ${code}`);
+        throw Error.BadRequest(`Invalid or inactive coupon id: ${data}`);
       }
       return coupon;
     } catch (error) {
+      if (error?.status) throw error;
       throw Error.SomethingWentWrong();
     }
   },
@@ -699,6 +706,19 @@ userDbController.app = {
       })
     } catch (error) {
       throw Error.SomethingWentWrong();
+    }
+  },
+  getStoreCityById: async (storeId) => {
+    if (!storeId) return null;
+    try {
+      const addr = await userDbController.Models.PartnerAddress.findOne({
+        where: { store_id: storeId, status: "active" },
+        attributes: ["city"],
+        raw: true,
+      });
+      return addr?.city || null;
+    } catch {
+      return null;
     }
   },
   getappointmentbyid: async (id) => {
@@ -1118,7 +1138,7 @@ userDbController.app = {
   WHERE
     p.location IS NOT NULL AND p.status = 'active'
     AND s.status = 'active' AND s.completion_status = 'completed'
-    AND s.name LIKE CONCAT('%', :search_term, '%')
+    AND s.name LIKE CONCAT('%', :search_term, '%') ESCAPE '!'
     AND ST_X(p.location) BETWEEN :min_lng AND :max_lng
     AND ST_Y(p.location) BETWEEN :min_lat AND :max_lat
     AND ST_Distance_Sphere(
@@ -1137,7 +1157,7 @@ userDbController.app = {
         max_lat: maxLat,
         min_lng: minLng,
         max_lng: maxLng,
-        search_term: search
+        search_term: escapeLikePattern(search)
       };
 
       const result = await connection.query(sql, {
@@ -1181,7 +1201,7 @@ userDbController.app = {
   WHERE
     p.location IS NOT NULL AND p.status = 'active'
     AND s.status = 'active' AND s.completion_status = 'completed'
-    AND ss.service_name LIKE CONCAT('%', :service, '%')
+    AND ss.service_name LIKE CONCAT('%', :service, '%') ESCAPE '!'
     AND ST_X(p.location) BETWEEN :min_lng AND :max_lng
     AND ST_Y(p.location) BETWEEN :min_lat AND :max_lat
     AND ST_Distance_Sphere(
@@ -1200,7 +1220,7 @@ userDbController.app = {
         max_lat: maxLat,
         min_lng: minLng,
         max_lng: maxLng,
-        service: service
+        service: escapeLikePattern(service)
       };
 
       const result = await connection.query(sql, {
@@ -2567,8 +2587,8 @@ WHERE S.status = 'active'
       }
       const orderSql = {
         rating: "rating DESC, distance ASC",
-        price_asc: "SS.servicePrice ASC, distance ASC",
-        price_desc: "SS.servicePrice DESC, distance ASC",
+        price_asc: "SS.servicePrice IS NULL, SS.servicePrice <= 0, SS.servicePrice ASC, distance ASC",
+        price_desc: "SS.servicePrice IS NULL, SS.servicePrice <= 0, SS.servicePrice DESC, distance ASC",
         distance: "distance ASC",
       }[sort] || "distance ASC";
 
@@ -2649,7 +2669,9 @@ WHERE S.status = 'active'
                    'name', ss.service_name,
                    'price', ss.amount,
                    'discountedPrice', ss.discounted_amount,
-                   'important', ss.important
+                   'important', ss.important,
+                   'tierDiscounts', ss.tier_discounts,
+                   'serviceCategory', ss.service_category
                  )
                  ORDER BY ss.important DESC, ss.priority DESC, ss.discounted_amount ASC
                ),
@@ -2783,12 +2805,12 @@ WHERE S.status = 'active'
       // ✅ Search filter
       if (search) {
         conditions.push(`
-        (S.name LIKE :search OR S.id IN (
+        (S.name LIKE :search ESCAPE '!' OR S.id IN (
           SELECT store_id FROM StoreServices 
-          WHERE service_name LIKE :search AND status = 'active'
+          WHERE service_name LIKE :search ESCAPE '!' AND status = 'active'
         ))
       `);
-        replacements.search = `%${search}%`;
+        replacements.search = `%${escapeLikePattern(search)}%`;
       }
 
       // ✅ Category filter
@@ -2802,11 +2824,40 @@ WHERE S.status = 'active'
         replacements.category = category;
       }
 
-      // ✅ ALWAYS JOIN address (important)
+      // ✅ ALWAYS JOIN address (important), deduplicating multi-branch stores
       let addressJoin = `
       LEFT JOIN PartnerAddress PA 
       ON PA.store_id = S.id AND PA.status = 'active'
     `;
+
+      if (lat && lng) {
+        conditions.push(`(
+          PA.id IS NULL OR NOT EXISTS (
+            SELECT 1 FROM PartnerAddress PA2
+            WHERE PA2.store_id = PA.store_id
+              AND PA2.status = 'active'
+              AND PA2.id <> PA.id
+              AND (
+                ST_Distance_Sphere(PA2.location, POINT(:longitude, :latitude))
+                  < ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude))
+                OR (
+                  ST_Distance_Sphere(PA2.location, POINT(:longitude, :latitude))
+                    = ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude))
+                  AND PA2.id < PA.id
+                )
+              )
+          )
+        )`);
+      } else {
+        conditions.push(`(
+          PA.id IS NULL OR NOT EXISTS (
+            SELECT 1 FROM PartnerAddress PA2
+            WHERE PA2.store_id = PA.store_id
+              AND PA2.status = 'active'
+              AND PA2.id < PA.id
+          )
+        )`);
+      }
 
       let distanceSelect = 'NULL AS distance';
 
@@ -2849,8 +2900,8 @@ WHERE S.status = 'active'
       const distanceOrder = lat && lng ? 'distance IS NULL, distance ASC' : 'S.id DESC';
       const orderSql = {
         rating: `rating DESC, ${distanceOrder}`,
-        price_asc: `SS.servicePrice ASC, ${distanceOrder}`,
-        price_desc: `SS.servicePrice DESC, ${distanceOrder}`,
+        price_asc: `SS.servicePrice IS NULL, SS.servicePrice <= 0, SS.servicePrice ASC, ${distanceOrder}`,
+        price_desc: `SS.servicePrice IS NULL, SS.servicePrice <= 0, SS.servicePrice DESC, ${distanceOrder}`,
         distance: distanceOrder,
       }[sort] || distanceOrder;
 
@@ -2860,14 +2911,27 @@ WHERE S.status = 'active'
       FROM Reviews WHERE status = 'active' GROUP BY store_id
     ) R ON R.store_id = S.id
     `;
+      const matchedExpr = search ? "CASE WHEN ss.service_name LIKE :search ESCAPE '!' THEN 1 ELSE 0 END" : "0";
+      const matchedNameExpr = search
+        ? `SUBSTRING_INDEX(GROUP_CONCAT(CASE WHEN ss.service_name LIKE :search ESCAPE '!' THEN ss.service_name END ORDER BY ss.discounted_amount ASC SEPARATOR '||'), '||', 1),`
+        : "";
+      const matchedPriceExpr = search
+        ? `MIN(CASE WHEN ss.service_name LIKE :search ESCAPE '!' THEN ss.discounted_amount END),`
+        : "";
+      const servicesOrder = search
+        ? `${matchedExpr} DESC, ss.important DESC, ss.priority DESC, ss.discounted_amount ASC`
+        : `ss.important DESC, ss.priority DESC, ss.discounted_amount ASC`;
+
       const servicesJoin = `
     LEFT JOIN (
       SELECT ss.store_id, 
              COALESCE(
+               ${matchedPriceExpr}
                MIN(CASE WHEN ss.important = 1 THEN ss.discounted_amount END),
                MIN(ss.discounted_amount)
              ) AS servicePrice, 
              COALESCE(
+               ${matchedNameExpr}
                SUBSTRING_INDEX(
                  GROUP_CONCAT(
                    CASE WHEN ss.important = 1 THEN ss.service_name END
@@ -2889,9 +2953,12 @@ WHERE S.status = 'active'
                    'name', ss.service_name,
                    'price', ss.amount,
                    'discountedPrice', ss.discounted_amount,
-                   'important', ss.important
+                   'important', ss.important,
+                   'matched', ${matchedExpr},
+                   'tierDiscounts', ss.tier_discounts,
+                   'serviceCategory', ss.service_category
                  )
-                 ORDER BY ss.important DESC, ss.priority DESC, ss.discounted_amount ASC
+                 ORDER BY ${servicesOrder}
                ),
                ']'
              ) AS servicesList,
@@ -4384,12 +4451,41 @@ END AS distance
         categoryClause = `AND sc.name = :category`;
       }
 
+      const paDedupClause = hasLocation
+        ? `AND (
+          pa.id IS NULL OR NOT EXISTS (
+            SELECT 1 FROM PartnerAddress pa2
+            WHERE pa2.store_id = pa.store_id
+              AND pa2.status = 'active'
+              AND pa2.id <> pa.id
+              AND (
+                ST_Distance_Sphere(pa2.location, ST_GeomFromText(CONCAT('POINT(', :lng, ' ', :lat, ')')))
+                  < ST_Distance_Sphere(pa.location, ST_GeomFromText(CONCAT('POINT(', :lng, ' ', :lat, ')')))
+                OR (
+                  ST_Distance_Sphere(pa2.location, ST_GeomFromText(CONCAT('POINT(', :lng, ' ', :lat, ')')))
+                    = ST_Distance_Sphere(pa.location, ST_GeomFromText(CONCAT('POINT(', :lng, ' ', :lat, ')')))
+                  AND pa2.id < pa.id
+                )
+              )
+          )
+        )`
+        : `AND (
+          pa.id IS NULL OR NOT EXISTS (
+            SELECT 1 FROM PartnerAddress pa2
+            WHERE pa2.store_id = pa.store_id
+              AND pa2.status = 'active'
+              AND pa2.id < pa.id
+          )
+        )`;
+
       const sql = `
         SELECT
           ss.id AS service_id,
           ss.service_name,
           ss.amount,
           ss.discounted_amount,
+          ss.tier_discounts,
+          ss.service_category,
           ss.duration,
           ss.service_for,
           s.id AS store_id,
@@ -4408,7 +4504,8 @@ END AS distance
         WHERE ss.status = 'active'
           AND s.status = 'active'
           AND s.completion_status = 'completed'
-          AND ss.service_name LIKE CONCAT('%', :q, '%')
+          AND ss.service_name LIKE CONCAT('%', :q, '%') ESCAPE '!'
+          ${paDedupClause}
           ${genderClause}
           ${categoryClause}
         ORDER BY ${distanceOrder} ss.priority DESC, ss.amount ASC
@@ -4416,7 +4513,7 @@ END AS distance
       `;
 
       const countSql = `
-        SELECT COUNT(ss.id) AS total
+        SELECT COUNT(DISTINCT ss.id) AS total
         FROM StoreServices ss
         JOIN Store s ON ss.store_id = s.id
         LEFT JOIN PartnerAddress pa ON pa.store_id = s.id AND pa.status = 'active'
@@ -4424,12 +4521,12 @@ END AS distance
         WHERE ss.status = 'active'
           AND s.status = 'active'
           AND s.completion_status = 'completed'
-          AND ss.service_name LIKE CONCAT('%', :q, '%')
+          AND ss.service_name LIKE CONCAT('%', :q, '%') ESCAPE '!'
           ${genderClause}
           ${categoryClause}
       `;
 
-      const replacements = { q: q || '', limit, offset };
+      const replacements = { q: escapeLikePattern(q || ''), limit, offset };
       if (hasLocation) { replacements.lat = lat; replacements.lng = lng; }
       if (gender && gender !== 'unisex') replacements.gender = gender;
       if (category) replacements.category = category;

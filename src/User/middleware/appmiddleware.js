@@ -23,6 +23,11 @@ import { broadcastNewBooking } from "../../core/utils/sseManager.js";
 import { sendBookingConfirmedWhatsApp } from "../../core/utils/whatsappNotification.js";
 import { resolveDiscountedAmount, getActiveCategoryDiscountsMap } from "../../core/utils/servicePricing.js";
 import {
+    isCouponValidForContext,
+    deduplicateCategoriesByName,
+    applyServicePricing,
+} from "../../core/utils/sqlAndCouponHelpers.js";
+import {
     recordAppEvents,
     recordAppHeartbeat,
     claimUserSessionTouch,
@@ -513,15 +518,15 @@ userappmiddleware.user = {
             }
 
             // booking_date is date-only (05:30 IST); the appointment time is
-            // the slot's start, so measure the 10 hours from day + Slots.from.
+            // the slot's start, so measure the 2 hours from day + Slots.from.
             const slot = get_ordrer.slot_id
                 ? await userDbController.Models.Slots.findOne({ where: { id: get_ordrer.slot_id }, raw: true })
                 : null;
             const appointmentAt = new Date(buildAppointmentDateTime(get_ordrer.booking_date, slot?.from));
 
-            // Paid and cancelled more than 10 hours before the appointment →
-            // refund. An unpaid booking has nothing to refund.
-            if (isPaidBooking(get_ordrer) && appointmentAt - new Date() > 10 * 60 * 60 * 1000) {
+            // Paid and cancelled more than 2 hours before the appointment →
+            // refund. An unpaid or within-2-hours cancellation cancels without refund.
+            if (isPaidBooking(get_ordrer) && appointmentAt - new Date() > 2 * 60 * 60 * 1000) {
 
                 const cancel_ortder = await userDbController.app.cancelorder(body, user.id);
                 if (!cancel_ortder) {
@@ -2226,13 +2231,17 @@ userappmiddleware.user = {
             throw Error.SomethingWentWrong();
         }
     },
-    getactivecoupons: async ({ body, user }) => {
+    getactivecoupons: async ({ body, query, user }) => {
         try {
             const getcoupons = await userDbController.app.getactivecoupons(body, user.id);
 
             if (!getcoupons || getcoupons.length == 0) {
                 return []
             }
+
+            const storeId = body?.store_id ?? query?.store_id ?? null;
+            const rawCity = body?.city ?? query?.city ?? null;
+            const storeCity = rawCity || (storeId ? await userDbController.app.getStoreCityById(storeId) : null);
 
             for (const item of getcoupons) {
                 item.id = item.id;
@@ -2241,17 +2250,19 @@ userappmiddleware.user = {
                 item.used_count = usageCount;
             }
 
+            const now = new Date();
             const filteredCoupons = getcoupons.filter(coupon => {
+                if (!isCouponValidForContext(coupon, { now, storeCity, storeId })) {
+                    return false;
+                }
                 if (parseInt(coupon.usage_limit) && parseInt(coupon.usage_limit) > 0) {
                     return coupon.used_count < parseInt(coupon.usage_limit);
                 }
                 return true; // Include coupons with no usage limit
             });
 
-
             return filteredCoupons;
         } catch (error) {
-            //console.log("🚀 ~ getactivecoupons: ~ error:", error)
             throw Error.SomethingWentWrong("could not get active coupons")
         }
 
@@ -2259,9 +2270,13 @@ userappmiddleware.user = {
     validatecoupon: async ({ body, user }) => {
         try {
             const getcoupon = await userDbController.app.validatecoupon(body, user.id);
+            const storeId = body?.store_id ?? null;
+            const rawCity = body?.city ?? null;
+            const storeCity = rawCity || (storeId ? await userDbController.app.getStoreCityById(storeId) : null);
 
-            if (!getcoupon || getcoupon === null || getcoupon === undefined) {
-                return "The coupon is Invalid or has expired"
+            if (!getcoupon || !isCouponValidForContext(getcoupon, { now: new Date(), storeCity, storeId })) {
+                void recordUserEvent({ userId: user?.id, event: "coupon_attempt_failed", couponCode: body?.code });
+                throw Error.BadRequest("The coupon is Invalid or has expired");
             }
 
             void recordUserEvent({ userId: user.id, event: "coupon_apply", couponCode: body.code });
@@ -2269,7 +2284,8 @@ userappmiddleware.user = {
         } catch (error) {
             // Invalid / expired code: a failed attempt (repeated-attempt analytics).
             void recordUserEvent({ userId: user?.id, event: "coupon_attempt_failed", couponCode: body?.code });
-            throw Error.SomethingWentWrong("could not validate coupon")
+            if (error?.status) throw error;
+            throw Error.BadRequest("The coupon is Invalid or has expired");
         }
     },
     getstoresbyserach: async ({ body, user }) => {
@@ -2684,22 +2700,29 @@ userappmiddleware.user = {
             }
         }
 
-        const { rawData, totalRecords } = await userDbController.app.getNearbyStoresv2({
-            latitude: lat,
-            longitude: lng,
-            gender: genderFilter,
-            radius,
-            user_id: user?.id || null,
-            limit: parsedLimit,
-            page: parsedPage,
-            sort: allowedSorts.includes(sort) ? sort : "distance",
-            minRating: minRating ?? null,
-            minPrice: minPrice ?? null,
-            maxPrice: maxPrice ?? null,
-            hasOffers: hasOffers === true || hasOffers === "true"
-        });
+        const [{ rawData, totalRecords }, categoryDiscounts] = await Promise.all([
+            userDbController.app.getNearbyStoresv2({
+                latitude: lat,
+                longitude: lng,
+                gender: genderFilter,
+                radius,
+                user_id: user?.id || null,
+                limit: parsedLimit,
+                page: parsedPage,
+                sort: allowedSorts.includes(sort) ? sort : "distance",
+                minRating: minRating ?? null,
+                minPrice: minPrice ?? null,
+                maxPrice: maxPrice ?? null,
+                hasOffers: hasOffers === true || hasOffers === "true"
+            }),
+            getActiveCategoryDiscountsMap(),
+        ]);
 
         const totalPages = Math.ceil(totalRecords / parsedLimit);
+        const pricingCtx = {
+            bookingCount: user?.paid_booking_count ?? null,
+            categoryDiscounts,
+        };
 
         return {
             pagination: {
@@ -2708,12 +2731,16 @@ userappmiddleware.user = {
                 totalRecords,
                 totalPages
             },
-            data: formatNearbyStores(rawData)
+            data: formatNearbyStores(rawData, pricingCtx)
         };
     },
 
     getAllSalons: async (params) => {
-    let result = await userDbController.app.getAllSalons(params);
+    const [initialResult, categoryDiscounts] = await Promise.all([
+        userDbController.app.getAllSalons(params),
+        getActiveCategoryDiscountsMap(),
+    ]);
+    let result = initialResult;
 
     // Fallback if no nearby results
     if (params.lat && params.lng && result.rawData.length === 0) {
@@ -2724,13 +2751,24 @@ userappmiddleware.user = {
         });
     }
 
+    let bookingCount = null;
+    if (params.userId) {
+        const u = await userDbController.Models.User.findOne({
+            where: { id: params.userId },
+            attributes: ["paid_booking_count"],
+            raw: true,
+        });
+        bookingCount = u?.paid_booking_count ?? null;
+    }
+
     return formatSalonList({
         rawData: result.rawData,
         page: params.page,
         limit: params.limit,
         totalRecords: result.totalRecords,
         lat: params.lat,
-        lng: params.lng
+        lng: params.lng,
+        pricingCtx: { bookingCount, categoryDiscounts },
     });
     },
     // getTopSalons: async ({ limit, page, gender, userId, lat, lng }) => {
@@ -2967,11 +3005,13 @@ userappmiddleware.user = {
                 return [];
             }
 
-            return categories.map((item, index) => ({
+            const mapped = categories.map((item) => ({
                 id: item.id,
                 label: item.name,
                 imageUrl: item.image || null,
             }));
+
+            return deduplicateCategoriesByName(mapped);
 
         } catch (error) {
             throw new Error("Failed to fetch categories");
@@ -3170,6 +3210,9 @@ userappmiddleware.user = {
     getactivecouponv2: async (req) => {
         try {
             const userId = req.user.id;
+            const storeId = req.query?.store_id ?? req.body?.store_id ?? null;
+            const rawCity = req.query?.city ?? req.body?.city ?? null;
+            const storeCity = rawCity || (storeId ? await userDbController.app.getStoreCityById(storeId) : null);
 
             const getcoupons = await userDbController.app.getactivecoupons();
             if (!getcoupons?.length) return [];
@@ -3192,7 +3235,7 @@ userappmiddleware.user = {
 
             const now = new Date();
             const filteredCoupons = couponsWithUsage.filter(coupon => {
-                if (coupon.end_date && new Date(coupon.end_date) < now) {
+                if (!isCouponValidForContext(coupon, { now, storeCity, storeId })) {
                     return false;
                 }
                 const limit = Number(coupon.usage_limit);
@@ -3484,15 +3527,24 @@ userappmiddleware.user = {
             const page = parseInt(req.query?.page || req.body?.page || '1', 10);
             const limit = Math.min(parseInt(req.query?.limit || req.body?.limit || '20', 10), 50);
 
-            return await userDbController.app.searchServices({
-                q,
-                lat: lat != null && !isNaN(lat) ? lat : null,
-                lng: lng != null && !isNaN(lng) ? lng : null,
-                gender,
-                category,
-                page,
-                limit,
-            });
+            const [result, categoryDiscounts] = await Promise.all([
+                userDbController.app.searchServices({
+                    q,
+                    lat: lat != null && !isNaN(lat) ? lat : null,
+                    lng: lng != null && !isNaN(lng) ? lng : null,
+                    gender,
+                    category,
+                    page,
+                    limit,
+                }),
+                getActiveCategoryDiscountsMap(),
+            ]);
+
+            const bookingCount = req.user?.paid_booking_count ?? null;
+            return {
+                ...result,
+                services: applyServicePricing(result.services, bookingCount, categoryDiscounts),
+            };
         } catch (error) {
             if (error.status) throw error;
             throw Error.SomethingWentWrong(error.message || 'Failed to search services');

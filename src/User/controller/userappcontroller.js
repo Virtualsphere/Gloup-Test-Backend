@@ -17,7 +17,7 @@ export const getprofile = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -37,7 +37,7 @@ export const getallstores = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -56,7 +56,7 @@ export const addfavourites = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -76,7 +76,7 @@ export const getfavourites = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -95,7 +95,7 @@ export const deletefavourites = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -116,7 +116,7 @@ export const addreview = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -135,7 +135,7 @@ export const getallreview = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -154,7 +154,7 @@ export const updaterating = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -173,7 +173,7 @@ export const deletereview = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -192,7 +192,7 @@ export const getinvitecode = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -211,7 +211,7 @@ export const verifyinvitecode = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -230,7 +230,7 @@ export const initiaterefund = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -249,7 +249,7 @@ export const updatebooking = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -268,7 +268,7 @@ export const gettransactions = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -287,7 +287,7 @@ export const getnotification = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -323,7 +323,7 @@ export const getbanner = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -342,7 +342,7 @@ export const getstorebyid = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -361,7 +361,7 @@ export const getslotsbydate = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -380,7 +380,7 @@ export const addtocart = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -401,7 +401,7 @@ export const createorder = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -422,7 +422,7 @@ export const createInternalOrder = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -442,7 +442,7 @@ export const createRazorpayOrder = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -463,7 +463,7 @@ export const paymentsucssess = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -483,7 +483,7 @@ export const getallappoinments = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -503,7 +503,7 @@ export const getstorebycategory = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -523,7 +523,7 @@ export const getallcategory = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -544,7 +544,7 @@ export const deleteuser = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -564,7 +564,7 @@ export const topsaloons = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -585,7 +585,7 @@ export const getactiveactivecoupons = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -606,7 +606,7 @@ export const validatecoupon = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -629,7 +629,7 @@ export const getstorebysearch = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -651,7 +651,7 @@ export const getstorebyservices = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -671,7 +671,7 @@ export const create_order_wallet = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -692,7 +692,7 @@ export const getwalletamount = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -713,7 +713,7 @@ export const getnearbystores = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -735,7 +735,7 @@ export const addwallet = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
