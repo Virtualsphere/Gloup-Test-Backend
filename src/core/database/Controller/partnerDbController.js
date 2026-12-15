@@ -5560,13 +5560,24 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
     },
 
     getAlertsV2: async (storeId, category = "all") => {
-      const whereClause = { partner_id: storeId };
-      if (category && category !== "all") {
-        whereClause.category = category;
-      }
-      const [items, unreadCount] = await Promise.all([
+      const inferCategory = (row) => {
+        const raw = String(row.category || "").trim().toLowerCase();
+        const text = `${row.title || ""} ${row.description || ""}`.toLowerCase();
+        if (raw && raw !== "booking") return raw;
+        if (text.includes("cancel") || text.includes("refund")) return "cancel";
+        if (text.includes("payout") || text.includes("settled")) return "payout";
+        if (text.includes("subscription") || text.includes("renew") || text.includes("plan")) {
+          return "subscription";
+        }
+        if (text.includes("review") || text.includes("★") || text.includes("rating")) {
+          return "review";
+        }
+        return raw || "booking";
+      };
+
+      const [rows, unreadCount] = await Promise.all([
         Models.PartnerNotificationLogs.findAll({
-          where: whereClause,
+          where: { partner_id: storeId },
           order: [
             ["date", "DESC"],
             ["id", "DESC"],
@@ -5577,18 +5588,36 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
           where: { partner_id: storeId, is_read: false },
         }),
       ]);
+
+      const normalized = rows.map((n) => ({
+        id: n.id,
+        title: n.title || "Notification",
+        description: n.description || "",
+        category: inferCategory(n),
+        is_read: Boolean(n.is_read),
+        read_at: n.read_at || null,
+        date: n.date || null,
+        image: n.image || null,
+      }));
+
+      const filterKey = String(category || "all").toLowerCase();
+      const filterMap = {
+        bookings: new Set(["booking", "cancel"]),
+        booking: new Set(["booking", "cancel"]),
+        money: new Set(["payout", "subscription", "money"]),
+        reviews: new Set(["review", "reviews"]),
+        review: new Set(["review", "reviews"]),
+      };
+      const items =
+        filterKey === "all"
+          ? normalized
+          : filterMap[filterKey]
+            ? normalized.filter((item) => filterMap[filterKey].has(item.category))
+            : normalized.filter((item) => item.category === filterKey);
+
       return {
         unread_count: Number(unreadCount || 0),
-        items: items.map((n) => ({
-          id: n.id,
-          title: n.title || "Notification",
-          description: n.description || "",
-          category: n.category || "booking",
-          is_read: Boolean(n.is_read),
-          read_at: n.read_at || null,
-          date: n.date || null,
-          image: n.image || null,
-        })),
+        items,
       };
     },
 
