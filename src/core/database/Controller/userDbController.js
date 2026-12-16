@@ -3034,14 +3034,17 @@ WHERE S.status = 'active'
       FROM Reviews WHERE status = 'active' GROUP BY store_id
     ) R ON R.store_id = S.id
     `;
-      const matchedExpr = search ? "CASE WHEN ss.service_name LIKE :search ESCAPE '!' THEN 1 ELSE 0 END" : "0";
-      const matchedNameExpr = search
-        ? `SUBSTRING_INDEX(GROUP_CONCAT(CASE WHEN ss.service_name LIKE :search ESCAPE '!' THEN ss.service_name END ORDER BY ss.discounted_amount ASC SEPARATOR '||'), '||', 1),`
+      const searchServiceCond = searchTokens.length > 0
+        ? `(${searchTokens.map((_, idx) => `ss.service_name LIKE :searchTok_${idx} ESCAPE '!'`).join(" OR ")})`
         : "";
-      const matchedPriceExpr = search
-        ? `MIN(CASE WHEN ss.service_name LIKE :search ESCAPE '!' THEN ss.discounted_amount END),`
+      const matchedExpr = searchServiceCond ? `CASE WHEN ${searchServiceCond} THEN 1 ELSE 0 END` : "0";
+      const matchedNameExpr = searchServiceCond
+        ? `SUBSTRING_INDEX(GROUP_CONCAT(CASE WHEN ${searchServiceCond} THEN ss.service_name END ORDER BY ss.discounted_amount ASC SEPARATOR '||'), '||', 1),`
         : "";
-      const servicesOrder = search
+      const matchedPriceExpr = searchServiceCond
+        ? `MIN(CASE WHEN ${searchServiceCond} THEN ss.discounted_amount END),`
+        : "";
+      const servicesOrder = searchServiceCond
         ? `${matchedExpr} DESC, ss.important DESC, ss.priority DESC, ss.discounted_amount ASC`
         : `ss.important DESC, ss.priority DESC, ss.discounted_amount ASC`;
 
