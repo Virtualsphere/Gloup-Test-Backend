@@ -682,6 +682,41 @@ const buildDynamicServices = (servicesList, pricingCtx = null) => {
   }
 };
 
+const formatNextSlot = (store) => {
+  const today = store?.nextSlotToday ? String(store.nextSlotToday).trim() : "";
+  if (today) return `today, ${today}`;
+  const tomorrow = store?.nextSlotTomorrow ? String(store.nextSlotTomorrow).trim() : "";
+  if (tomorrow) return `tomorrow, ${tomorrow}`;
+  return null;
+};
+
+const formatSalonGender = (rawProvidedFor, storeType) => {
+  try {
+    let ids = [];
+    if (Array.isArray(rawProvidedFor)) {
+      ids = rawProvidedFor.map(Number).filter(Number.isFinite);
+    } else if (typeof rawProvidedFor === "string" && rawProvidedFor.trim()) {
+      const trimmed = rawProvidedFor.trim();
+      if (trimmed.startsWith("[")) {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) ids = parsed.map(Number).filter(Number.isFinite);
+      } else {
+        ids = trimmed.split(",").map((x) => Number(x.trim())).filter(Number.isFinite);
+      }
+    }
+    if (ids.includes(4) || (ids.includes(1) && ids.includes(2))) return "Unisex";
+    if (ids.includes(1)) return "Men";
+    if (ids.includes(2)) return "Women";
+  } catch (e) {
+    // ignore malformed services_provided_for JSON and fall through
+  }
+  const type = String(storeType || "").toLowerCase().trim();
+  if (type.includes("unisex") || type.includes("family")) return "Unisex";
+  if (type.includes("female") || type.includes("ladies") || type.includes("women")) return "Women";
+  if (type.includes("male") || type.includes("barber") || type === "men") return "Men";
+  return null;
+};
+
 // Best offer on a salon's services, for the "FLAT ₹150 OFF" / "50% OFF" card badge.
 const buildOfferBadge = (servicesList, pricingCtx = null) => {
   try {
@@ -692,11 +727,11 @@ const buildOfferBadge = (servicesList, pricingCtx = null) => {
         : JSON.parse(servicesList);
     let best = null;
     for (const s of list.filter(Boolean)) {
-      const price = Number(s.price);
+      const strikePrice = Math.max(Number(s.price) || 0, Number(s.fakePrice) || 0);
       const disc = Number(resolveDynamicEntryPrice(s, pricingCtx));
-      if (!(price > 0) || !(disc > 0) || disc >= price) continue; // a 0 price is bad data, not a 100% offer
-      const flat = Math.round(price - disc);
-      const percent = Math.round((flat / price) * 100);
+      if (!(strikePrice > 0) || !(disc > 0) || disc >= strikePrice) continue; // a 0 price is bad data, not a 100% offer
+      const flat = Math.round(strikePrice - disc);
+      const percent = Math.round((flat / strikePrice) * 100);
       if (!best || percent > best.percent) {
         best = { type: "percentage", percent, flat, serviceName: s.name };
       }
@@ -745,11 +780,8 @@ export function formatNearbyStores(stores = [], pricingCtx = null) {
       serviceName: store.serviceName || null,
       servicePrice: resolvedPrice,
       salontype: store.store_type || null,
-      nextSlot: store.nextSlotToday && String(store.nextSlotToday).trim()
-        ? `today, ${String(store.nextSlotToday).trim()}`
-        : (store.nextSlotTomorrow && String(store.nextSlotTomorrow).trim()
-            ? `tomorrow, ${String(store.nextSlotTomorrow).trim()}`
-            : null),
+      salonGender: formatSalonGender(store.services_provided_for, store.store_type),
+      nextSlot: formatNextSlot(store),
       dynamicServices,
       offerBadge: buildOfferBadge(store.servicesList, pricingCtx),
       address,
@@ -812,6 +844,7 @@ export const formatSalonList = ({
         logo: media.logo,
         images: media.images,
         salontype: store.store_type,
+        salonGender: formatSalonGender(store.services_provided_for, store.store_type),
         rating: Number(store.rating),
         reviewCount: Number(store.reviewCount),
         distance: distance,
@@ -820,6 +853,7 @@ export const formatSalonList = ({
         isFavorite: Boolean(store.isFavorite),
         serviceName: store.serviceName,
         servicePrice: resolvedServicePrice,
+        nextSlot: formatNextSlot(store),
         dynamicServices,
         offerBadge: buildOfferBadge(store.servicesList, pricingCtx),
         categories: store.categories ? store.categories.split(",") : [],

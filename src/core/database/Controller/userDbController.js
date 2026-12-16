@@ -409,6 +409,50 @@ userDbController.auth = {
   }
 }
 
+const NEXT_SLOT_JOIN_SQL = `
+  LEFT JOIN (
+      SELECT sl.store_id,
+             TRIM(TIME_FORMAT(
+               MIN(CASE
+                 WHEN LOWER(sl.day) = LOWER(DAYNAME(CONVERT_TZ(NOW(), '+00:00', '+05:30')))
+                  AND sl.\`from\` >= TIME(CONVERT_TZ(NOW(), '+00:00', '+05:30'))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM StoreWeeklyHolidays swh
+                    WHERE swh.store_id = sl.store_id
+                      AND swh.weekday = DAYOFWEEK(CONVERT_TZ(NOW(), '+00:00', '+05:30')) - 1
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM StoreHolidays sh
+                    WHERE sh.store_id = sl.store_id
+                      AND sh.holiday_date = DATE(CONVERT_TZ(NOW(), '+00:00', '+05:30'))
+                  )
+                 THEN sl.\`from\`
+               END),
+               '%l:%i %p'
+             )) AS nextSlotToday,
+             TRIM(TIME_FORMAT(
+               MIN(CASE
+                 WHEN LOWER(sl.day) = LOWER(DAYNAME(DATE_ADD(CONVERT_TZ(NOW(), '+00:00', '+05:30'), INTERVAL 1 DAY)))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM StoreWeeklyHolidays swh2
+                    WHERE swh2.store_id = sl.store_id
+                      AND swh2.weekday = DAYOFWEEK(DATE_ADD(CONVERT_TZ(NOW(), '+00:00', '+05:30'), INTERVAL 1 DAY)) - 1
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM StoreHolidays sh2
+                    WHERE sh2.store_id = sl.store_id
+                      AND sh2.holiday_date = DATE(DATE_ADD(CONVERT_TZ(NOW(), '+00:00', '+05:30'), INTERVAL 1 DAY))
+                  )
+                 THEN sl.\`from\`
+               END),
+               '%l:%i %p'
+             )) AS nextSlotTomorrow
+      FROM Slots sl
+      WHERE sl.status = 'active'
+      GROUP BY sl.store_id
+  ) SL ON SL.store_id = S.id
+`;
+
 userDbController.app = {
   getprofile: async (id) => {
     try {
@@ -2601,6 +2645,7 @@ WHERE S.status = 'active'
       S.salon_image,
       S.is_premium,
       S.store_type,
+      S.services_provided_for,
 
       PA.latitude,
       PA.longitude,
@@ -2672,6 +2717,7 @@ WHERE S.status = 'active'
                    'name', ss.service_name,
                    'price', ss.amount,
                    'discountedPrice', ss.discounted_amount,
+                   'fakePrice', ss.fake_price,
                    'important', ss.important,
                    'tierDiscounts', ss.tier_discounts,
                    'serviceCategory', ss.service_category
@@ -2693,27 +2739,7 @@ WHERE S.status = 'active'
       GROUP BY sl.store_id
   ) L ON L.store_id = S.id
 
-  LEFT JOIN (
-      SELECT sl.store_id,
-             TIME_FORMAT(
-               MIN(CASE
-                 WHEN LOWER(sl.day) = LOWER(DAYNAME(CONVERT_TZ(NOW(), '+00:00', '+05:30')))
-                  AND sl.\`from\` >= TIME(CONVERT_TZ(NOW(), '+00:00', '+05:30'))
-                 THEN sl.\`from\`
-               END),
-               '%l:%i %p'
-             ) AS nextSlotToday,
-             TIME_FORMAT(
-               MIN(CASE
-                 WHEN LOWER(sl.day) = LOWER(DAYNAME(DATE_ADD(CONVERT_TZ(NOW(), '+00:00', '+05:30'), INTERVAL 1 DAY)))
-                 THEN sl.\`from\`
-               END),
-               '%l:%i %p'
-             ) AS nextSlotTomorrow
-      FROM Slots sl
-      WHERE sl.status = 'active'
-      GROUP BY sl.store_id
-  ) SL ON SL.store_id = S.id
+  ${NEXT_SLOT_JOIN_SQL}
 
   WHERE 
       S.status = 'active'
@@ -2811,7 +2837,7 @@ WHERE S.status = 'active'
     maxDistance = null
   }) => {
     const filterKey = `${sort ?? ''}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}_${maxDistance ?? ''}`;
-    const cacheKey = `salons_v10_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
+    const cacheKey = `salons_v11_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
 
     // Shared cache without per-user data (see getNearbyStoresv2). Free-text
     // search keys are unbounded, so they bypass the cache instead of filling Redis.
@@ -2981,6 +3007,7 @@ WHERE S.status = 'active'
                    'name', ss.service_name,
                    'price', ss.amount,
                    'discountedPrice', ss.discounted_amount,
+                   'fakePrice', ss.fake_price,
                    'duration', ss.duration,
                    'serviceFor', ss.service_for,
                    'important', ss.important,
@@ -3015,6 +3042,7 @@ WHERE S.status = 'active'
       S.salon_image,
       S.is_premium,
       S.store_type,
+      S.services_provided_for,
 
       IFNULL(R.rating_avg, 0) AS rating,
       IFNULL(R.review_count, 0) AS reviewCount,
@@ -3025,6 +3053,9 @@ WHERE S.status = 'active'
       SS.servicesList,
 
       L.languageCodes,
+
+      SL.nextSlotToday,
+      SL.nextSlotTomorrow,
 
       0 AS isFavorite,
 
@@ -3050,6 +3081,8 @@ WHERE S.status = 'active'
       JOIN Languages l ON l.id = sl.language_id AND l.status = 'active'
       GROUP BY sl.store_id
     ) L ON L.store_id = S.id
+
+    ${NEXT_SLOT_JOIN_SQL}
 
     ${whereClause}
 
