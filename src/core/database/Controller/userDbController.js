@@ -4735,9 +4735,9 @@ END AS distance
           LIMIT :fetchLimit
         `;
 
-        return sequelize.query(sql, {
+        return runRead(sql, {
           replacements,
-          type: QueryTypes.SELECT,
+          type: Sequelize.QueryTypes.SELECT,
         });
       };
 
