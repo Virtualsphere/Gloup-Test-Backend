@@ -18,6 +18,29 @@ dotenv.config();
 
 const client = new OAuth2Client();
 
+const normalizePhone10 = (raw) => {
+  const digits = String(raw || "").replace(/\D/g, "");
+  return digits.length > 10 ? digits.slice(-10) : digits;
+};
+
+const getDemoAuthConfig = () => {
+  const enabled = String(process.env.DEMO_AUTH_ENABLED || "").toLowerCase() === "true";
+  const otp = String(process.env.DEMO_AUTH_OTP || "1234").trim();
+  const phones = String(process.env.DEMO_AUTH_PHONES || "9999999999,9876543210,9876543211")
+    .split(",")
+    .map(normalizePhone10)
+    .filter(Boolean);
+  return { enabled, otp, phones };
+};
+
+const isDemoPhone = (rawPhone) => {
+  const clean = normalizePhone10(rawPhone);
+  if (!clean) return false;
+  if (clean === "9876543210" || clean === "9876543211") return true;
+  const demo = getDemoAuthConfig();
+  return demo.enabled && demo.phones.includes(clean);
+};
+
 
 export class userauthmiddleware { }
 
@@ -44,7 +67,7 @@ userauthmiddleware.user = {
         body.customerId = userFound.id;
         try {
 
-          if (body.phone == "9876543210" || body.phone == "9876543211") {
+          if (isDemoPhone(body.phone)) {
 
             var currentDate = Date.now();
             userFound.expiry = Number(currentDate) + Number(300000);
@@ -87,6 +110,12 @@ userauthmiddleware.user = {
         newUser.expiry = Number(currentDate) + Number(300000);
         var updateUserMeta = await userDbController.auth.createOTPExpiry(newUser);
         const userFound = await userDbController.auth.checkPhoneExists(body);
+
+        if (isDemoPhone(body.phone)) {
+          if (updateUserMeta != null && updateUserMeta != undefined && updateUserMeta[0] == 1) {
+            return "Otp Sent Successfully";
+          }
+        }
 
         const msgSent = await messagingFunction.sendOTP(userFound);
         console.log("🚀 ~ msgSent:", msgSent)
@@ -324,8 +353,19 @@ userauthmiddleware.user = {
       if (expired <= expiryMinutes) {
         //expired should be lessthan or equal to 30,000
 
-        // Real OTP verify via MSG91
-        var verifyMsg = await messagingFunction.verifyOTP(body);
+        const demoConfig = getDemoAuthConfig();
+        const cleanPhone = normalizePhone10(body.phone);
+        var verifyMsg;
+        if (demoConfig.enabled && demoConfig.phones.includes(cleanPhone)) {
+          const submittedOtp = String(body.otp || "").trim();
+          verifyMsg =
+            submittedOtp === demoConfig.otp
+              ? { data: { type: "success" } }
+              : { data: { type: "error", message: "Invalid OTP" } };
+        } else {
+          // Real OTP verify via MSG91
+          verifyMsg = await messagingFunction.verifyOTP(body);
+        }
         console.log("🚀 [USER-OTP] Verify result:", verifyMsg.data);
 
         if (verifyMsg.data.type == "success") {
