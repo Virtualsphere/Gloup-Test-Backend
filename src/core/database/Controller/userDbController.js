@@ -453,6 +453,69 @@ const NEXT_SLOT_JOIN_SQL = `
   ) SL ON SL.store_id = S.id
 `;
 
+const HOME_CATEGORY_TO_SERVICE_IDS = {
+  56: [5, 19, 27, 28],           // Haircut
+  55: [6, 20, 21],               // Beard
+  54: [7, 18, 22, 23, 25, 26, 30], // Facial
+  53: [12, 13],                  // Nails
+  52: [17, 29, 31],              // Massage
+  51: [3, 14, 15],               // Makeup
+  50: [4, 5, 10, 11],            // Styling
+  49: [9, 24],                   // Threading
+};
+
+const CATEGORY_KEYWORD_MAP = [
+  [/hair\s*cut|haircut/, [5, 19, 27, 28]],
+  [/beard|shave|trim/, [6, 20, 21]],
+  [/facial|clean|skin|detan|de-tan|bleach/, [7, 18, 22, 23, 25, 26, 30]],
+  [/nail|manicure|pedicure/, [12, 13]],
+  [/massage|spa/, [11, 17, 29, 31]],
+  [/makeup|bridal/, [3, 14, 15]],
+  [/styl|color|colour|keratin/, [4, 5, 10, 11]],
+  [/thread|eyebrow|wax/, [8, 9, 24]],
+];
+
+async function resolveServiceCategoryIds(rawCategory) {
+  const trimmed = rawCategory != null ? String(rawCategory).trim() : "";
+  if (!trimmed || trimmed.toLowerCase() === "all") return [];
+  const numId = Number(trimmed);
+  const ids = new Set();
+  if (Number.isFinite(numId) && numId > 0) {
+    ids.add(numId);
+    const mapped = HOME_CATEGORY_TO_SERVICE_IDS[numId];
+    if (mapped) mapped.forEach((id) => ids.add(id));
+  }
+
+  let lookupName = trimmed.toLowerCase();
+  if (Number.isFinite(numId) && numId > 0 && !HOME_CATEGORY_TO_SERVICE_IDS[numId]) {
+    const [rows] = await connection.query(
+      "SELECT name FROM category WHERE id = :id LIMIT 1",
+      { replacements: { id: numId } }
+    );
+    if (rows?.[0]?.name) {
+      lookupName = String(rows[0].name).toLowerCase();
+    }
+  }
+  for (const [pattern, catIds] of CATEGORY_KEYWORD_MAP) {
+    if (pattern.test(lookupName)) {
+      catIds.forEach((id) => ids.add(id));
+    }
+  }
+  return Array.from(ids);
+}
+
+function tokenizeSearchTerms(rawQuery) {
+  const normalized = String(rawQuery || "")
+    .replace(/\bsaloons?\b/gi, "salon")
+    .trim();
+  if (!normalized) return [];
+  return normalized
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .slice(0, 4);
+}
+
 userDbController.app = {
   getprofile: async (id) => {
     try {
@@ -2837,7 +2900,7 @@ WHERE S.status = 'active'
     maxDistance = null
   }) => {
     const filterKey = `${sort ?? ''}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}_${maxDistance ?? ''}`;
-    const cacheKey = `salons_v12_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
+    const cacheKey = `salons_v13_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
 
     // Shared cache without per-user data (see getNearbyStoresv2). Free-text
     // search keys are unbounded, so they bypass the cache instead of filling Redis.
@@ -2853,28 +2916,35 @@ WHERE S.status = 'active'
         conditions.push(genderCondition);
       }
 
-      // ✅ Search filter
-      if (search) {
-        conditions.push(`
-        (S.name LIKE :search ESCAPE '!' OR S.id IN (
-          SELECT store_id FROM StoreServices 
-          WHERE service_name LIKE :search ESCAPE '!' AND status = 'active'
-        ))
-      `);
-        replacements.search = `%${escapeLikePattern(search)}%`;
+      // ✅ Search filter (supports salon name, area, city, service name, and "saloon" typo)
+      const searchTokens = tokenizeSearchTerms(search);
+      if (searchTokens.length > 0) {
+        const tokenClauses = searchTokens.map((tok, idx) => {
+          const param = `searchTok_${idx}`;
+          replacements[param] = `%${escapeLikePattern(tok)}%`;
+          return `(
+            S.name LIKE :${param} ESCAPE '!'
+            OR PA.area LIKE :${param} ESCAPE '!'
+            OR PA.city LIKE :${param} ESCAPE '!'
+            OR S.id IN (
+              SELECT store_id FROM StoreServices
+              WHERE service_name LIKE :${param} ESCAPE '!' AND status = 'active'
+            )
+          )`;
+        });
+        conditions.push(tokenClauses.join(" AND "));
       }
 
-      // ✅ Category filter ('all' means unfiltered across every service category)
-      const normalizedCategory =
-        category != null ? String(category).trim() : '';
-      if (normalizedCategory && normalizedCategory.toLowerCase() !== 'all') {
+      // ✅ Category filter ('all' means unfiltered; resolves home `category` IDs to `Servicecategory` IDs)
+      const resolvedCatIds = await resolveServiceCategoryIds(category);
+      if (resolvedCatIds.length > 0) {
         conditions.push(`EXISTS (
           SELECT 1 FROM StoreServices ss_filter 
           WHERE ss_filter.store_id = S.id 
-            AND ss_filter.service_category = :category 
+            AND ss_filter.service_category IN (:categoryIds)
             AND ss_filter.status = 'active'
         )`);
-        replacements.category = normalizedCategory;
+        replacements.categoryIds = resolvedCatIds;
       }
 
       // ✅ ALWAYS JOIN address (important), deduplicating multi-branch stores
@@ -4042,12 +4112,13 @@ END AS distance
 
 
   // Category Filter
-  if (categoryId) {
+  const resolvedCatIds = await resolveServiceCategoryIds(categoryId);
+  if (resolvedCatIds.length > 0) {
     whereConditions += `
-      AND S.service_category = :categoryId
+      AND S.service_category IN (:categoryIds)
     `;
-    replacements.categoryId = categoryId;
-  } else {
+    replacements.categoryIds = resolvedCatIds;
+  } else if (!categoryId) {
     whereConditions += `
       AND (
         C.name LIKE '%-M'
@@ -4553,6 +4624,19 @@ END AS distance
           )
         )`;
 
+      const searchTokens = tokenizeSearchTerms(q);
+      const replacements = { limit, offset };
+      let searchWhereSql = "1=1";
+      if (searchTokens.length > 0) {
+        searchWhereSql = searchTokens
+          .map((tok, idx) => {
+            const param = `qTok_${idx}`;
+            replacements[param] = `%${escapeLikePattern(tok)}%`;
+            return `(ss.service_name LIKE :${param} ESCAPE '!' OR s.name LIKE :${param} ESCAPE '!' OR sc.name LIKE :${param} ESCAPE '!')`;
+          })
+          .join(" AND ");
+      }
+
       const sql = `
         SELECT
           ss.id AS service_id,
@@ -4584,7 +4668,7 @@ END AS distance
         WHERE ss.status = 'active'
           AND s.status = 'active'
           AND s.completion_status = 'completed'
-          AND ss.service_name LIKE CONCAT('%', :q, '%') ESCAPE '!'
+          AND ${searchWhereSql}
           ${paDedupClause}
           ${genderClause}
           ${categoryClause}
@@ -4601,12 +4685,11 @@ END AS distance
         WHERE ss.status = 'active'
           AND s.status = 'active'
           AND s.completion_status = 'completed'
-          AND ss.service_name LIKE CONCAT('%', :q, '%') ESCAPE '!'
+          AND ${searchWhereSql}
           ${genderClause}
           ${categoryClause}
       `;
 
-      const replacements = { q: escapeLikePattern(q || ''), limit, offset };
       if (hasLocation) { replacements.lat = lat; replacements.lng = lng; }
       if (gender && gender !== 'unisex') replacements.gender = gender;
       if (category) replacements.category = category;

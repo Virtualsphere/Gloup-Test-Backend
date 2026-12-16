@@ -1529,14 +1529,32 @@ userappmiddleware.user = {
 
             let razorpayOrderId = null;
             let paymentStatus = "pending";
-            let walletDeduction = 0;
+            const requestedWallet =
+                Boolean(is_wallet) || Number(wallet_amount_used) > 0
+                    ? Math.max(0, Number(wallet_amount_used) || 0)
+                    : 0;
+            const userWalletBalance = Math.max(0, Number(profile?.wallet) || 0);
+            const walletDeduction =
+                requestedWallet > 0
+                    ? Math.round(Math.min(userWalletBalance, requestedWallet, totalWithTaxes) * 100) / 100
+                    : 0;
+            if (requestedWallet > 0 && walletDeduction <= 0) {
+                throw Error.BadRequest("Insufficient GloUp Wallet balance");
+            }
+            const razorpayPayable =
+                Math.round(Math.max(0, totalWithTaxes - walletDeduction) * 100) / 100;
+            const isFullWallet = razorpayPayable <= 0;
 
-            // Create Razorpay Order
-            const rzpOrder = await razorpay.orders.create({
-                amount: Math.round(totalWithTaxes * 100),
-                currency: 'INR'
-            });
-            razorpayOrderId = rzpOrder.id;
+            if (isFullWallet) {
+                razorpayOrderId = `wallet_order_${Date.now()}_${user.id}`;
+            } else {
+                // Create Razorpay Order for the remaining payable after wallet deduction
+                const rzpOrder = await razorpay.orders.create({
+                    amount: Math.round(razorpayPayable * 100),
+                    currency: 'INR'
+                });
+                razorpayOrderId = rzpOrder.id;
+            }
 
             // 2. Handle Guest Booking (before the transaction: keep the slot lock short)
             let actualGuestId = guest_id;
@@ -1576,7 +1594,8 @@ userappmiddleware.user = {
                         profesional_id: professional_id,
                         razorpay_id: razorpayOrderId,
                         payment_status: paymentStatus,
-                        is_wallet: is_wallet,
+                        is_wallet: walletDeduction > 0 ? 1 : 0,
+                        wallet_used: walletDeduction,
                         is_discounted: is_discounted,
                         discounted_amount: finalTotal,
                         discount_id: discount_id,
@@ -1631,10 +1650,59 @@ userappmiddleware.user = {
                 throw error;
             });
 
+            if (isFullWallet) {
+                const walletPaymentId = `wallet_${Date.now()}_${user.id}`;
+                const fin = await finalizeBookingPayment({
+                    razorpayOrderId,
+                    razorpayPaymentId: walletPaymentId,
+                    userId: user.id,
+                });
+                if (fin.result !== "paid" && fin.result !== "already_paid") {
+                    await userDbController.app.releasePendingAppointment({
+                        appointmentId: appointment.id,
+                        userId: user.id,
+                    }).catch(() => {});
+                    throw Error.BadRequest("Unable to complete GloUp Wallet payment. Please try again.");
+                }
+                const servicePin = String(
+                    ((Number(appointment.id) * 7919 + Number(resolvedStoreId || 1) * 104729) % 9000) + 1000
+                );
+                return {
+                    order_id: appointment.id,
+                    razorpay_order_id: razorpayOrderId,
+                    amount: 0,
+                    paid_by_wallet: true,
+                    wallet_deducted: walletDeduction,
+                    confirmation_data: {
+                        orderId: appointment.id,
+                        bookingCode: `GLU-${appointment.id}`,
+                        servicePin,
+                        paymentId: walletPaymentId,
+                        paidAt: new Date().toISOString(),
+                    },
+                    currency: "INR",
+                    booking_date: booking_date,
+                    status: "booked",
+                    pricing: {
+                        subtotal: calculatedSubTotal,
+                        coupon_discount: couponDiscountApplied,
+                        taxable_amount: finalTotal,
+                        gst_rate: GST_RATE * 100,
+                        gst_amount: gstAmount,
+                        platform_fee: platformFeeAmount,
+                        wallet_used: walletDeduction,
+                        total: totalWithTaxes,
+                        amount_payable: 0,
+                    }
+                };
+            }
+
             return {
                 order_id: appointment.id,
                 razorpay_order_id: razorpayOrderId,
-                amount: totalWithTaxes,
+                amount: razorpayPayable,
+                paid_by_wallet: false,
+                wallet_deducted: walletDeduction,
                 currency: "INR",
                 booking_date: booking_date,
                 status: "booked",
@@ -1645,7 +1713,9 @@ userappmiddleware.user = {
                     gst_rate: GST_RATE * 100,
                     gst_amount: gstAmount,
                     platform_fee: platformFeeAmount,
-                    total: totalWithTaxes
+                    wallet_used: walletDeduction,
+                    total: totalWithTaxes,
+                    amount_payable: razorpayPayable,
                 }
             };
 
@@ -1689,11 +1759,15 @@ userappmiddleware.user = {
 
             // The signature used to be stored without being checked. Prove the
             // payment is real before the booking is marked paid.
+            const expectedGatewayRupees = Math.max(
+                0,
+                Math.round((Number(appointment.amount) - (Number(appointment.wallet_used) || 0)) * 100) / 100
+            );
             const verification = await verifyPayment({
                 orderId: razorpay_order_id,
                 paymentId: razorpay_payment_id,
                 signature: razorpay_signature,
-                expectedAmountPaise: Math.round(Number(appointment.amount) * 100),
+                expectedAmountPaise: Math.round(expectedGatewayRupees * 100),
             });
             if (!verification.ok) {
                 console.warn(`[paymentsuccessV2] verification failed for order ${razorpay_order_id}: ${verification.reason}`);

@@ -3,7 +3,7 @@ import { connection } from "../database/connection.js";
 import * as Models from "../database/models/index.js";
 import { syncUserLoyaltyStatus } from "./loyalty.js";
 import { SLOT_OCCUPANCY_SQL } from "./slotOccupancy.js";
-import { creditStoreWallet } from "./walletService.js";
+import { creditStoreWallet, debitUserWallet } from "./walletService.js";
 import { invalidateUserCacheAfter } from "../utils/userCache.js";
 
 const PAID = ["success", "sucssess"];
@@ -96,6 +96,15 @@ export async function finalizeBookingPayment(
         }
 
         if (finalStatus === "booked") {
+            const walletUsed = Math.round((Number(appointment.wallet_used) || 0) * 100) / 100;
+            if (walletUsed > 0 && appointment.user_id) {
+                await debitUserWallet({
+                    userId: appointment.user_id,
+                    amount: walletUsed,
+                    description: `Paid via GloUp Wallet for booking GLU-${appointment.id}`,
+                    transaction: t,
+                });
+            }
             if (appointment.user_id) {
                 await q("UPDATE `User` SET `paid_booking_count` = IFNULL(`paid_booking_count`, 0) + 1 WHERE `id` = :u", { u: appointment.user_id }, t, Sequelize.QueryTypes.UPDATE);
                 await syncUserLoyaltyStatus(appointment.user_id, t);

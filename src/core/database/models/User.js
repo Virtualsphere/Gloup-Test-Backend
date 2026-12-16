@@ -676,6 +676,12 @@ appointments.init({
     allowNull: false,
     defaultValue: 3,
   },
+  // Amount (rupees) deducted from GloUp Wallet for this booking.
+  wallet_used: {
+    type: DataTypes.DECIMAL(10, 2),
+    allowNull: false,
+    defaultValue: 0,
+  },
   status: {
     type: DataTypes.ENUM('booked', 'cancelled', 'completed', 'confirmed', 'refunded', 'pending'),
     allowNull: true,
