@@ -2988,7 +2988,11 @@ WHERE S.status = 'active'
                    'tierDiscounts', ss.tier_discounts,
                    'serviceCategory', ss.service_category,
                    'categoryName', sc.name,
-                   'categoryImage', sc.image
+                   'categoryImage', CASE
+                     WHEN sc.imageKey LIKE 'http%' THEN sc.imageKey
+                     WHEN sc.imageKey IS NOT NULL AND sc.imageKey != '' THEN CONCAT('https://storage.googleapis.com/gloup-images/', TRIM(LEADING '/' FROM sc.imageKey))
+                     ELSE NULL
+                   END
                  )
                  ORDER BY ${servicesOrder}
                ),
@@ -4530,7 +4534,11 @@ END AS distance
           s.name AS store_name,
           s.images AS store_images,
           sc.name AS category_name,
-          sc.image AS category_image,
+          CASE
+            WHEN sc.imageKey LIKE 'http%' THEN sc.imageKey
+            WHEN sc.imageKey IS NOT NULL AND sc.imageKey != '' THEN CONCAT('https://storage.googleapis.com/gloup-images/', TRIM(LEADING '/' FROM sc.imageKey))
+            ELSE NULL
+          END AS category_image,
           COALESCE(
             (SELECT AVG(r.rating) FROM Reviews r WHERE r.store_id = s.id AND r.status = 'active'),
             0
