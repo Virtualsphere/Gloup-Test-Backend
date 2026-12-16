@@ -414,17 +414,17 @@ const NEXT_SLOT_JOIN_SQL = `
       SELECT sl.store_id,
              TRIM(TIME_FORMAT(
                MIN(CASE
-                 WHEN LOWER(sl.day) = LOWER(DAYNAME(CONVERT_TZ(NOW(), '+00:00', '+05:30')))
-                  AND sl.\`from\` >= TIME(CONVERT_TZ(NOW(), '+00:00', '+05:30'))
+                 WHEN LOWER(sl.day) = LOWER(DAYNAME(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30')))
+                  AND sl.\`from\` >= TIME(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'))
                   AND NOT EXISTS (
                     SELECT 1 FROM StoreWeeklyHolidays swh
                     WHERE swh.store_id = sl.store_id
-                      AND swh.weekday = DAYOFWEEK(CONVERT_TZ(NOW(), '+00:00', '+05:30')) - 1
+                      AND swh.weekday = DAYOFWEEK(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30')) - 1
                   )
                   AND NOT EXISTS (
                     SELECT 1 FROM StoreHolidays sh
                     WHERE sh.store_id = sl.store_id
-                      AND sh.holiday_date = DATE(CONVERT_TZ(NOW(), '+00:00', '+05:30'))
+                      AND sh.holiday_date = DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'))
                   )
                  THEN sl.\`from\`
                END),
@@ -432,16 +432,16 @@ const NEXT_SLOT_JOIN_SQL = `
              )) AS nextSlotToday,
              TRIM(TIME_FORMAT(
                MIN(CASE
-                 WHEN LOWER(sl.day) = LOWER(DAYNAME(DATE_ADD(CONVERT_TZ(NOW(), '+00:00', '+05:30'), INTERVAL 1 DAY)))
+                 WHEN LOWER(sl.day) = LOWER(DAYNAME(DATE_ADD(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'), INTERVAL 1 DAY)))
                   AND NOT EXISTS (
                     SELECT 1 FROM StoreWeeklyHolidays swh2
                     WHERE swh2.store_id = sl.store_id
-                      AND swh2.weekday = DAYOFWEEK(DATE_ADD(CONVERT_TZ(NOW(), '+00:00', '+05:30'), INTERVAL 1 DAY)) - 1
+                      AND swh2.weekday = DAYOFWEEK(DATE_ADD(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'), INTERVAL 1 DAY)) - 1
                   )
                   AND NOT EXISTS (
                     SELECT 1 FROM StoreHolidays sh2
                     WHERE sh2.store_id = sl.store_id
-                      AND sh2.holiday_date = DATE(DATE_ADD(CONVERT_TZ(NOW(), '+00:00', '+05:30'), INTERVAL 1 DAY))
+                      AND sh2.holiday_date = DATE(DATE_ADD(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'), INTERVAL 1 DAY))
                   )
                  THEN sl.\`from\`
                END),
@@ -2837,7 +2837,7 @@ WHERE S.status = 'active'
     maxDistance = null
   }) => {
     const filterKey = `${sort ?? ''}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}_${maxDistance ?? ''}`;
-    const cacheKey = `salons_v11_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
+    const cacheKey = `salons_v12_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
 
     // Shared cache without per-user data (see getNearbyStoresv2). Free-text
     // search keys are unbounded, so they bypass the cache instead of filling Redis.
