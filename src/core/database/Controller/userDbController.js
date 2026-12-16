@@ -2977,13 +2977,18 @@ WHERE S.status = 'active'
                '[',
                GROUP_CONCAT(
                  JSON_OBJECT(
+                   'id', ss.id,
                    'name', ss.service_name,
                    'price', ss.amount,
                    'discountedPrice', ss.discounted_amount,
+                   'duration', ss.duration,
+                   'serviceFor', ss.service_for,
                    'important', ss.important,
                    'matched', ${matchedExpr},
                    'tierDiscounts', ss.tier_discounts,
-                   'serviceCategory', ss.service_category
+                   'serviceCategory', ss.service_category,
+                   'categoryName', sc.name,
+                   'categoryImage', sc.image
                  )
                  ORDER BY ${servicesOrder}
                ),
@@ -4525,6 +4530,7 @@ END AS distance
           s.name AS store_name,
           s.images AS store_images,
           sc.name AS category_name,
+          sc.image AS category_image,
           COALESCE(
             (SELECT AVG(r.rating) FROM Reviews r WHERE r.store_id = s.id AND r.status = 'active'),
             0

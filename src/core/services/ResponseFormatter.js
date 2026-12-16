@@ -668,9 +668,14 @@ const buildDynamicServices = (servicesList, pricingCtx = null) => {
     const highlighted = list.filter((s) => Number(s.important) === 1);
     const chosen = matched.length ? matched : (highlighted.length ? highlighted : list);
     return chosen.slice(0, 5).map((s) => ({
+      id: s.id != null ? Number(s.id) : null,
       name: s.name,
       price: s.price != null ? Number(s.price) : null,
       discountedPrice: resolveDynamicEntryPrice(s, pricingCtx),
+      duration: s.duration ?? null,
+      serviceFor: s.serviceFor ?? null,
+      categoryName: s.categoryName ?? null,
+      categoryImage: s.categoryImage ?? null,
     }));
   } catch (e) {
     return [];
