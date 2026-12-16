@@ -4565,15 +4565,33 @@ END AS distance
       console.log(payload);
 
       if (Object.keys(payload).length > 0) {
-        await userDbController.Models.User.update(payload, {
-          where: { id: userId, status: 'active' }
-        });
+        try {
+          await userDbController.Models.User.update(payload, {
+            where: { id: userId, status: 'active' }
+          });
+        } catch (error) {
+          if (error.name !== 'SequelizeUniqueConstraintError') throw error;
+          // One taken email/phone must not throw away the rest of the form: gender is
+          // required to book, and the app sends it together with the contact details.
+          const taken = Object.keys(error.fields || {}).filter((f) => f === 'email' || f === 'phone');
+          const rest = { ...payload };
+          taken.forEach((f) => delete rest[f]);
+          if (taken.length > 0 && Object.keys(rest).length > 0) {
+            await userDbController.Models.User.update(rest, {
+              where: { id: userId, status: 'active' }
+            });
+          }
+          throw { duplicateField: taken[0] || 'email' };
+        }
       }
 
       return true;
     } catch (error) {
       console.error("updateProfileV2 error:", error);
-      if (error.name === 'SequelizeUniqueConstraintError') {
+      if (error.duplicateField === 'phone') {
+        throw Error.BadRequest("Phone number is already in use by another account");
+      }
+      if (error.duplicateField || error.name === 'SequelizeUniqueConstraintError') {
         throw Error.BadRequest("Email is already in use by another account");
       }
       throw Error.InternalError("Failed to update user profile");
@@ -4767,6 +4785,15 @@ END AS distance
             (SELECT AVG(r.rating) FROM Reviews r WHERE r.store_id = s.id AND r.status = 'active'),
             0
           ) AS store_rating,
+          (
+            SELECT COUNT(DISTINCT ss2.store_id)
+            FROM StoreServices ss2
+            JOIN Store s2 ON s2.id = ss2.store_id
+            WHERE ss2.service_name = ss.service_name
+              AND ss2.status = 'active'
+              AND s2.status = 'active'
+              AND s2.completion_status = 'completed'
+          ) AS salon_count,
           ${distanceSelect}
         FROM StoreServices ss
         JOIN Store s ON ss.store_id = s.id

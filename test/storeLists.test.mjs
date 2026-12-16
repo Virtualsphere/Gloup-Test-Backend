@@ -101,6 +101,33 @@ test("slot summary: returns 14 days under ONLY_FULL_GROUP_BY and counts booked s
   assert.ok(r.days.filter((d) => d.date !== day).every((d) => d.available_count === 1));
 });
 
+test("service search: each suggestion carries how many salons offer that service", async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  const a = await mkStore("Salon A", 13.0827, 80.2707);
+  await mkStore("Salon B", 13.09, 80.28); // both create an active "Haircut"
+  const r = await controller.app.searchServices({ q: "Haircut", lat: 13.0827, lng: 80.2707 });
+  assert.ok(r.services.length >= 2);
+  assert.ok(r.services.every((x) => Number(x.salon_count) === 2), "two salons offer Haircut");
+  assert.ok(a.id);
+});
+
+test("profile update: a taken email is refused but gender and name are still saved", async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  const owner = await mkUser("Owner");
+  await owner.update({ email: "taken@example.com" });
+  const me = await mkUser("Me");
+  await assert.rejects(
+    controller.app.updateProfileV2(me.id, { firstname: "Mathan", email: "taken@example.com", gender: "Male" }),
+    /Email is already in use/
+  );
+  const saved = await M.User.findByPk(me.id, { raw: true });
+  assert.equal(saved.gender, "Male");
+  assert.equal(saved.firstname, "Mathan");
+  assert.ok(!saved.email, "the taken email was not applied");
+  // A clean update still works.
+  assert.equal(await controller.app.updateProfileV2(me.id, { email: "free@example.com" }), true);
+});
+
 test("all-salons: favourites are per user, search is never cached, maxDistance filters", async (t) => {
   if (skipReason) return t.skip(skipReason);
   const one = await mkStore("Near One", 13.0827, 80.2707);
