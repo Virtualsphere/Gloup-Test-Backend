@@ -3866,19 +3866,21 @@ END AS distance
           S.duration,
           S.status,
           S.priority,
+          S.important,
           S.service_for,
           S.service_category,
           C.name AS category_name,
+          C.imageKey AS category_image,
 
-          -- Popular status
+          -- Popular status (only curated important/featured services, not every priority > 0)
           CASE
-              WHEN S.priority > 0 THEN true
+              WHEN S.important = 1 THEN true
               ELSE false
           END AS is_popular,
 
           -- Popular rank
           CASE
-              WHEN S.priority > 0 THEN S.priority
+              WHEN S.important = 1 OR S.priority > 0 THEN S.priority
               ELSE null
           END AS popular_rank
 

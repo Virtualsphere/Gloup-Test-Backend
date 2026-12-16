@@ -214,7 +214,10 @@ export function formatSalonResponse({
     isPremium: store.is_premium,
     rating: Number(ratingData?.avg_rating || 0).toFixed(1),
     reviewCount: ratingData?.reviewCount || 0,
-    gender: store.store_type,
+    gender:
+      formatSalonGender(store.services_provided_for, store.store_type) ||
+      store.store_type ||
+      "Unisex",
     salonimage,
     logo,
     isOpen: checkIfOpen(slots, store.latitude, store.longitude),
@@ -289,7 +292,7 @@ function formatServices(services = []) {
         : null,
 
       // FIXED
-      isPopular: Boolean(service.is_popular),
+      isPopular: Boolean(service.is_popular ?? service.important),
 
       // ADD THESE
       popularRank: service.popular_rank || null,
@@ -299,6 +302,12 @@ function formatServices(services = []) {
       serviceFor: service.service_for || "unisex",
 
       category: service.category_name || null,
+
+      categoryImage: service.category_image
+        ? (String(service.category_image).startsWith("http")
+            ? service.category_image
+            : `https://storage.googleapis.com/gloup-images/${String(service.category_image).replace(/^\/+/, "")}`)
+        : null,
     };
   });
 }
