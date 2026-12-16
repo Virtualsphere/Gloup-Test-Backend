@@ -869,11 +869,17 @@ export const getAllSalons = async (req, res) => {
       }
     }
 
+    const rawCat = category != null ? String(category).trim() : "";
+    const parsedCategory =
+      rawCat && rawCat.toLowerCase() !== "all" && !isNaN(Number(rawCat))
+        ? Number(rawCat)
+        : null;
+
     const result = await userappmiddleware.user.getAllSalons({
       page: parsedPage,
       limit: parsedLimit,
       gender: genderFilter,
-      category: category ? Number(category) : null,
+      category: parsedCategory,
       lat: parsedLat,
       lng: parsedLng,
       search: search || null,
