@@ -132,11 +132,11 @@ Store.init({
   },
   createdAt: {
     type: DataTypes.DATE,
-    defaultValue: new Date()
+    defaultValue: DataTypes.NOW
   },
   updatedAt: {
     type: DataTypes.DATE,
-    defaultValue: new Date()
+    defaultValue: DataTypes.NOW
   },
   salon_image: {
     type: DataTypes.STRING(500), // primary image
@@ -229,11 +229,11 @@ StoreSession.init({
   },
   created_at: {
     type: DataTypes.DATE,
-    defaultValue: new Date()
+    defaultValue: DataTypes.NOW
   },
   updated_at: {
     type: DataTypes.DATE,
-    defaultValue: new Date()
+    defaultValue: DataTypes.NOW
   },
   userAgent: {
     type: DataTypes.STRING,
@@ -1269,7 +1269,7 @@ PartnerSubscriptionPlans.init({
   },
   created_at: {
     type: DataTypes.DATE,
-    defaultValue: new Date(),
+    defaultValue: DataTypes.NOW,
   }
 }, {
   sequelize: connection,
