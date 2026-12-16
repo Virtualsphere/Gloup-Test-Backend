@@ -623,7 +623,7 @@ appointments.init({
     allowNull: true,
   },
   amount: {
-    type: DataTypes.BIGINT,
+    type: DataTypes.DECIMAL(10, 2),
     allowNull: true,
   },
   slot_id: {
@@ -659,7 +659,7 @@ appointments.init({
     allowNull: true,
   },
   discounted_amount: {
-    type: DataTypes.BIGINT,
+    type: DataTypes.DECIMAL(10, 2),
     allowNull: true,
   },
   discount_id: {
@@ -667,7 +667,7 @@ appointments.init({
     allowNull: true,
   },
   gst: {
-    type: DataTypes.BIGINT,
+    type: DataTypes.DECIMAL(10, 2),
     allowNull: true,
   },
   // Platform fee (rupees) charged to the customer on this booking.

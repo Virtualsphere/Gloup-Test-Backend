@@ -1986,6 +1986,9 @@ FROM Store S JOIN PartnerAddress a ON S.address_id = a.id WHERE S.status = 'acti
   a.gst,
   a.platform_fee,
   a.is_wallet,
+  a.wallet_used,
+  a.is_discounted,
+  c.code AS coupon_code,
   a.payment_id,
   a.refund_amount,
   a.refund_method,
@@ -2013,12 +2016,14 @@ FROM Store S JOIN PartnerAddress a ON S.address_id = a.id WHERE S.status = 'acti
 JOIN Slots s ON a.slot_id = s.id
 JOIN Store st ON a.store_id = st.id
 JOIN PartnerAddress ad ON st.address_id = ad.id
+LEFT JOIN Coupons c ON a.discount_id = c.id
 LEFT JOIN Reviews r ON st.id = r.store_id AND r.status = 'active'
 WHERE a.user_id = :user_id
   AND ad.status = 'active'
   AND a.payment_status in ('sucssess','success')
 GROUP BY a.id, a.booking_date, a.created_at, a.updated_at, a.amount, a.discounted_amount,
-         a.gst, a.platform_fee, a.is_wallet, a.payment_id, a.refund_amount, a.refund_method,
+         a.gst, a.platform_fee, a.is_wallet, a.wallet_used, a.is_discounted, c.code,
+         a.payment_id, a.refund_amount, a.refund_method,
          a.status, s.from, s.to, s.id, st.id, st.name, st.phone, st.images,
          ad.addressLine1, ad.addressLine2, ad.district, ad.city, ad.zipcode, ad.latitude, ad.longitude
 ORDER BY a.booking_date DESC;`;
@@ -2900,7 +2905,7 @@ WHERE S.status = 'active'
     maxDistance = null
   }) => {
     const filterKey = `${sort ?? ''}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}_${maxDistance ?? ''}`;
-    const cacheKey = `salons_v13_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
+    const cacheKey = `salons_v14_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
 
     // Shared cache without per-user data (see getNearbyStoresv2). Free-text
     // search keys are unbounded, so they bypass the cache instead of filling Redis.
@@ -3037,15 +3042,21 @@ WHERE S.status = 'active'
       const searchServiceCond = searchTokens.length > 0
         ? `(${searchTokens.map((_, idx) => `ss.service_name LIKE :searchTok_${idx} ESCAPE '!'`).join(" OR ")})`
         : "";
-      const matchedExpr = searchServiceCond ? `CASE WHEN ${searchServiceCond} THEN 1 ELSE 0 END` : "0";
-      const matchedNameExpr = searchServiceCond
-        ? `SUBSTRING_INDEX(GROUP_CONCAT(CASE WHEN ${searchServiceCond} THEN ss.service_name END ORDER BY ss.discounted_amount ASC SEPARATOR '||'), '||', 1),`
+      const categoryServiceCond = resolvedCatIds.length > 0
+        ? "ss.service_category IN (:categoryIds)"
         : "";
-      const matchedPriceExpr = searchServiceCond
-        ? `MIN(CASE WHEN ${searchServiceCond} THEN ss.discounted_amount END),`
+      const activeMatchCond = searchServiceCond && categoryServiceCond
+        ? `(${searchServiceCond} AND ${categoryServiceCond})`
+        : (searchServiceCond || categoryServiceCond);
+      const matchedExpr = activeMatchCond ? `CASE WHEN ${activeMatchCond} THEN 1 ELSE 0 END` : "0";
+      const matchedNameExpr = activeMatchCond
+        ? `SUBSTRING_INDEX(GROUP_CONCAT(CASE WHEN ${activeMatchCond} THEN ss.service_name END ORDER BY ss.discounted_amount ASC SEPARATOR '||'), '||', 1),`
         : "";
-      const servicesOrder = searchServiceCond
-        ? `${matchedExpr} DESC, ss.important DESC, ss.priority DESC, ss.discounted_amount ASC`
+      const matchedPriceExpr = activeMatchCond
+        ? `MIN(CASE WHEN ${activeMatchCond} THEN ss.discounted_amount END),`
+        : "";
+      const servicesOrder = activeMatchCond
+        ? `${matchedExpr} DESC, ss.discounted_amount ASC, ss.important DESC, ss.priority DESC`
         : `ss.important DESC, ss.priority DESC, ss.discounted_amount ASC`;
 
       const servicesJoin = `
