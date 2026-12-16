@@ -4843,7 +4843,7 @@ END AS distance
           { replacements: { store_id, fromD, toD }, type: Sequelize.QueryTypes.SELECT }
         ),
         connection.query(
-          `SELECT slot_id, DATE_FORMAT(booking_date, '%Y-%m-%d') AS d, COUNT(id) AS cnt FROM appointments WHERE store_id = :store_id AND DATE(booking_date) BETWEEN :fromD AND :toD AND ${SLOT_OCCUPANCY_SQL} GROUP BY slot_id, DATE(booking_date)`,
+          `SELECT slot_id, DATE_FORMAT(booking_date, '%Y-%m-%d') AS d, COUNT(id) AS cnt FROM appointments WHERE store_id = :store_id AND DATE(booking_date) BETWEEN :fromD AND :toD AND ${SLOT_OCCUPANCY_SQL} GROUP BY slot_id, DATE_FORMAT(booking_date, '%Y-%m-%d')`,
           { replacements: { store_id, fromD, toD }, type: Sequelize.QueryTypes.SELECT }
         ),
       ]);

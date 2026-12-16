@@ -16,7 +16,7 @@ before(async () => {
 });
 after(shutdown);
 beforeEach(async () => {
-  await resetTables(["Store", "PartnerAddress", "StoreServices", "Favourites", "User", "Reviews"]);
+  await resetTables(["Store", "PartnerAddress", "StoreServices", "Favourites", "User", "Reviews", "Slots", "appointments"]);
   await redis.flushDb();
 });
 
@@ -48,7 +48,7 @@ test("nearby: user B never sees user A's favourites, and the shared cache holds 
   assert.deepEqual(flags(rb), { "Near One": 0, "Near Two": 0 });
   assert.deepEqual(flags(anon), { "Near One": 0, "Near Two": 0 });
 
-  const keys = await redis.keys("nearby_v8_*");
+  const keys = await redis.keys("nearby_v9_*");
   assert.equal(keys.length, 1, "one shared entry for all users");
   assert.ok(!(await redis.get(keys[0])).includes('"isFavorite":1'));
 });
@@ -86,6 +86,21 @@ test("nearby: radius argument widens and narrows the result", async (t) => {
   assert.deepEqual((await names(30)).sort(), ["Close", "Twenty km"]);
 });
 
+test("slot summary: returns 14 days under ONLY_FULL_GROUP_BY and counts booked slots", async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  const s = await mkStore("Slots Salon", 13.0827, 80.2707);
+  const slot = await M.Slots.create({ store_id: s.id, status: "active", from: "23:58:00", to: "23:59:00" });
+  const day = new Date(Date.now() + 9 * 86400000).toISOString().slice(0, 10);
+  await M.appointments.create({
+    user_id: 1, store_id: s.id, slot_id: slot.id, booking_date: day, amount: 1,
+    status: "booked", payment_status: "success", created_at: new Date(), updated_at: new Date(),
+  });
+  const r = await controller.app.getStoreSlotSummary({ store_id: s.id, days: 14, quantity: 1 });
+  assert.equal(r.days.length, 14);
+  assert.equal(r.days.find((d) => d.date === day).available_count, 0, "the booked chair is not counted as free");
+  assert.ok(r.days.filter((d) => d.date !== day).every((d) => d.available_count === 1));
+});
+
 test("all-salons: favourites are per user, search is never cached, maxDistance filters", async (t) => {
   if (skipReason) return t.skip(skipReason);
   const one = await mkStore("Near One", 13.0827, 80.2707);
@@ -100,12 +115,12 @@ test("all-salons: favourites are per user, search is never cached, maxDistance f
   assert.equal(Number(flags(sa)["Near One"]), 1);
   assert.equal(Number(flags(sb)["Near One"]), 0);
   assert.equal(sa.totalRecords, 3);
-  const keys = await redis.keys("salons_v10_*");
+  const keys = await redis.keys("salons_v15_*");
   assert.equal(keys.length, 1);
   assert.ok(!(await redis.get(keys[0])).includes('"isFavorite":1'));
 
   await q(a.id, { search: "Near" });
-  assert.equal((await redis.keys("salons_v10_*")).length, 1, "search results are not cached");
+  assert.equal((await redis.keys("salons_v15_*")).length, 1, "search results are not cached");
 
   const near = await q(a.id, { maxDistance: 5 });
   assert.equal(near.totalRecords, 2);
