@@ -2838,15 +2838,17 @@ WHERE S.status = 'active'
         replacements.search = `%${escapeLikePattern(search)}%`;
       }
 
-      // ✅ Category filter
-      if (category) {
+      // ✅ Category filter ('all' means unfiltered across every service category)
+      const normalizedCategory =
+        category != null ? String(category).trim() : '';
+      if (normalizedCategory && normalizedCategory.toLowerCase() !== 'all') {
         conditions.push(`EXISTS (
           SELECT 1 FROM StoreServices ss_filter 
           WHERE ss_filter.store_id = S.id 
             AND ss_filter.service_category = :category 
             AND ss_filter.status = 'active'
         )`);
-        replacements.category = category;
+        replacements.category = normalizedCategory;
       }
 
       // ✅ ALWAYS JOIN address (important), deduplicating multi-branch stores
