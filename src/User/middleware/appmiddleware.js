@@ -2748,12 +2748,17 @@ userappmiddleware.user = {
     },
 
     getnearbystoresv2: async ({ body, user }) => {
-        const { lat, lng, gender, page, limit, sort, minRating, minPrice, maxPrice, hasOffers, maxDistance } = body;
+        const { lat, lng, gender, page, limit, sort, minRating, minPrice, maxPrice, hasOffers, maxDistance, openNow, serviceIds } = body;
 
         if (!lat || !lng) {
             throw Error.SomethingWentWrong("lat and lng are required");
         }
-        const allowedSorts = ["distance", "rating", "price_asc", "price_desc"];
+        const allowedSorts = ["distance", "rating", "price_asc", "price_desc", "earliest_slot"];
+        const parsedServiceIds = Array.isArray(serviceIds)
+            ? serviceIds.map((v) => String(v).trim()).filter(Boolean)
+            : (typeof serviceIds === "string" && serviceIds.trim() !== ""
+                ? serviceIds.split(",").map((v) => v.trim()).filter(Boolean)
+                : []);
         const parsedPage = page ? Math.max(1, Number(page)) : 1;
         // Capped like get-all-stores so a client can never ask for an unbounded page.
         const parsedLimit = limit ? Math.min(50, Math.max(1, Number(limit) || 10)) : 10;
@@ -2787,7 +2792,9 @@ userappmiddleware.user = {
                 minRating: minRating ?? null,
                 minPrice: minPrice ?? null,
                 maxPrice: maxPrice ?? null,
-                hasOffers: hasOffers === true || hasOffers === "true"
+                hasOffers: hasOffers === true || hasOffers === "true",
+                openNow: openNow === true || openNow === "true" || openNow === 1 || openNow === "1",
+                serviceIds: parsedServiceIds
             }),
             getActiveCategoryDiscountsMap(),
         ]);
@@ -3033,9 +3040,9 @@ userappmiddleware.user = {
             message: "Store added to favourites"
         };
     },
-    getFavourites: async (userId) => {
+    getFavourites: async (userId, { lat = null, lng = null } = {}) => {
 
-        const data = await userDbController.app.getUserFavourites(userId);
+        const data = await userDbController.app.getUserFavourites(userId, { lat, lng });
 
         return {
             status: 200,

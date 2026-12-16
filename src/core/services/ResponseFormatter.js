@@ -804,6 +804,9 @@ export function formatNearbyStores(stores = [], pricingCtx = null) {
       salontype: store.store_type || null,
       salonGender: formatSalonGender(store.services_provided_for, store.store_type),
       nextSlot: formatNextSlot(store),
+      ...(store.isOpen !== undefined && store.isOpen !== null
+        ? { isOpen: Boolean(store.isOpen) }
+        : {}),
       dynamicServices: cleanDynamicServices,
       offerBadge: buildOfferBadge(store.servicesList, pricingCtx),
       address,
@@ -885,6 +888,9 @@ export const formatSalonList = ({
         serviceName: resolvedServiceName,
         servicePrice: resolvedServicePrice,
         nextSlot: formatNextSlot(store),
+        ...(store.isOpen !== undefined && store.isOpen !== null
+          ? { isOpen: Boolean(store.isOpen) }
+          : {}),
         dynamicServices: cleanDynamicServices,
         offerBadge: buildOfferBadge(store.servicesList, pricingCtx),
         categories: store.categories ? store.categories.split(",") : [],

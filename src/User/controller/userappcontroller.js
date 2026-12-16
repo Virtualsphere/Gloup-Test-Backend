@@ -837,7 +837,7 @@ export const getAllSalons = async (req, res) => {
   try {
     const startTime = Date.now();
 
-    let { page, limit, gender, category, lat, lng, search, sort, minRating, minPrice, maxPrice, hasOffers, maxDistance } = req.query;
+    let { page, limit, gender, category, lat, lng, search, sort, minRating, minPrice, maxPrice, hasOffers, maxDistance, openNow, serviceIds } = req.query;
 
     // Pagination validation
     const parsedPage = page ? Math.max(1, Number(page)) : 1;
@@ -875,6 +875,12 @@ export const getAllSalons = async (req, res) => {
         ? Number(rawCat)
         : null;
 
+    const parsedServiceIds = Array.isArray(serviceIds)
+      ? serviceIds.map((v) => String(v).trim()).filter(Boolean)
+      : (typeof serviceIds === "string" && serviceIds.trim() !== ""
+          ? serviceIds.split(",").map((v) => v.trim()).filter(Boolean)
+          : []);
+
     const result = await userappmiddleware.user.getAllSalons({
       page: parsedPage,
       limit: parsedLimit,
@@ -884,12 +890,14 @@ export const getAllSalons = async (req, res) => {
       lng: parsedLng,
       search: search || null,
       userId: req.user?.id || null,
-      sort: ["distance", "rating", "price_asc", "price_desc"].includes(sort) ? sort : null,
+      sort: ["distance", "rating", "price_asc", "price_desc", "earliest_slot"].includes(sort) ? sort : null,
       minRating: minRating != null && minRating !== "" && !isNaN(Number(minRating)) ? Number(minRating) : null,
       minPrice: minPrice != null && minPrice !== "" && !isNaN(Number(minPrice)) ? Number(minPrice) : null,
       maxPrice: maxPrice != null && maxPrice !== "" && !isNaN(Number(maxPrice)) ? Number(maxPrice) : null,
       hasOffers: hasOffers === true || hasOffers === "true",
-      maxDistance: maxDistance != null && maxDistance !== "" && !isNaN(Number(maxDistance)) && Number(maxDistance) > 0 ? Number(maxDistance) : null
+      maxDistance: maxDistance != null && maxDistance !== "" && !isNaN(Number(maxDistance)) && Number(maxDistance) > 0 ? Number(maxDistance) : null,
+      openNow: openNow === true || openNow === "true" || openNow === "1",
+      serviceIds: parsedServiceIds
     });
 
     // console.log(`Execution time: ${Date.now() - startTime}ms`);
@@ -1072,9 +1080,12 @@ export const toggleFavourite = async (req, res) => {
 export const getFavourites = async (req, res) => {
   try {
     const userId = req.user.id;
+    const rawLat = req.query.lat;
+    const rawLng = req.query.lng;
+    const lat = rawLat && !isNaN(Number(rawLat)) ? Number(rawLat) : null;
+    const lng = rawLng && !isNaN(Number(rawLng)) ? Number(rawLng) : null;
 
-
-    const result = await userappmiddleware.user.getFavourites(userId);
+    const result = await userappmiddleware.user.getFavourites(userId, { lat, lng });
 
     return res.status(200).json(result);
 

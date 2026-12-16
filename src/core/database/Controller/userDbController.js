@@ -504,6 +504,38 @@ async function resolveServiceCategoryIds(rawCategory) {
   return Array.from(ids);
 }
 
+const OPEN_NOW_EXISTS_SQL = `
+  EXISTS (
+    SELECT 1
+    FROM Slots sl_o
+    WHERE sl_o.store_id = S.id
+      AND sl_o.status = 'active'
+      AND LOWER(sl_o.day) = LOWER(DAYNAME(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30')))
+      AND NOT EXISTS (
+        SELECT 1 FROM StoreWeeklyHolidays swh_o
+        WHERE swh_o.store_id = S.id
+          AND swh_o.weekday = DAYOFWEEK(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30')) - 1
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM StoreHolidays sh_o
+        WHERE sh_o.store_id = S.id
+          AND sh_o.holiday_date = DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'))
+      )
+    GROUP BY sl_o.store_id
+    HAVING TIME(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30')) BETWEEN MIN(sl_o.\`from\`) AND MAX(sl_o.\`to\`)
+  )
+`;
+
+async function resolveFilterServiceCategoryIds(serviceIds = []) {
+  if (!Array.isArray(serviceIds) || serviceIds.length === 0) return [];
+  const merged = new Set();
+  for (const item of serviceIds) {
+    const resolved = await resolveServiceCategoryIds(item);
+    resolved.forEach((id) => merged.add(id));
+  }
+  return Array.from(merged);
+}
+
 function tokenizeSearchTerms(rawQuery) {
   const normalized = String(rawQuery || "")
     .replace(/\bsaloons?\b/gi, "salon")
@@ -2635,10 +2667,15 @@ WHERE S.status = 'active'
     minRating = null,
     minPrice = null,
     maxPrice = null,
-    hasOffers = false
+    hasOffers = false,
+    openNow = false,
+    serviceIds = []
   }) => {
-    const filterKey = `${sort}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}`;
-    const cacheKey = `nearby_v8_${parseFloat(latitude).toFixed(3)}_${parseFloat(longitude).toFixed(3)}_${gender||'all'}_${radius}_${limit}_${page}_${filterKey}`;
+    const normServiceIds = Array.isArray(serviceIds)
+      ? serviceIds.map((v) => String(v).trim()).filter(Boolean).sort()
+      : [];
+    const filterKey = `${sort}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}_${openNow ? 1 : 0}_${normServiceIds.join('-')}`;
+    const cacheKey = `nearby_v9_${parseFloat(latitude).toFixed(3)}_${parseFloat(longitude).toFixed(3)}_${gender||'all'}_${radius}_${limit}_${page}_${filterKey}`;
 
     // The cached value is shared by everyone near this spot: it holds no
     // per-user data. `isFavorite` is overlaid for the caller below.
@@ -2697,10 +2734,24 @@ WHERE S.status = 'active'
       if (hasOffers) {
         filterSql += " AND SS.hasOffer = 1";
       }
+      if (openNow) {
+        filterSql += ` AND ${OPEN_NOW_EXISTS_SQL}`;
+      }
+      const filterCatIds = await resolveFilterServiceCategoryIds(normServiceIds);
+      if (filterCatIds.length > 0) {
+        filterSql += ` AND EXISTS (
+          SELECT 1 FROM StoreServices ss_sf
+          WHERE ss_sf.store_id = S.id
+            AND ss_sf.status = 'active'
+            AND ss_sf.service_category IN (:filterCatIds)
+        )`;
+        replacements.filterCatIds = filterCatIds;
+      }
       const orderSql = {
         rating: "rating DESC, distance ASC",
         price_asc: "SS.servicePrice IS NULL, SS.servicePrice <= 0, SS.servicePrice ASC, distance ASC",
         price_desc: "SS.servicePrice IS NULL, SS.servicePrice <= 0, SS.servicePrice DESC, distance ASC",
+        earliest_slot: "SL.nextSlotToday IS NULL, SL.nextSlotToday ASC, SL.nextSlotTomorrow IS NULL, SL.nextSlotTomorrow ASC, distance ASC",
         distance: "distance ASC",
       }[sort] || "distance ASC";
 
@@ -2742,6 +2793,7 @@ WHERE S.status = 'active'
 
       SL.nextSlotToday,
       SL.nextSlotTomorrow,
+      ${OPEN_NOW_EXISTS_SQL} AS isOpen,
 
       0 AS isFavorite
 
@@ -2902,10 +2954,15 @@ WHERE S.status = 'active'
     minPrice = null,
     maxPrice = null,
     hasOffers = false,
-    maxDistance = null
+    maxDistance = null,
+    openNow = false,
+    serviceIds = []
   }) => {
-    const filterKey = `${sort ?? ''}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}_${maxDistance ?? ''}`;
-    const cacheKey = `salons_v14_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
+    const normServiceIds = Array.isArray(serviceIds)
+      ? serviceIds.map((v) => String(v).trim()).filter(Boolean).sort()
+      : [];
+    const filterKey = `${sort ?? ''}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}_${maxDistance ?? ''}_${openNow ? 1 : 0}_${normServiceIds.join('-')}`;
+    const cacheKey = `salons_v15_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
 
     // Shared cache without per-user data (see getNearbyStoresv2). Free-text
     // search keys are unbounded, so they bypass the cache instead of filling Redis.
@@ -3022,7 +3079,20 @@ WHERE S.status = 'active'
         conditions.push("ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude)) / 1000 <= :maxDistance");
         replacements.maxDistance = Number(maxDistance);
       }
-      const hasListFilters = conditions.some((c) => /R\.rating_avg|SS\./.test(c));
+      if (openNow) {
+        conditions.push(OPEN_NOW_EXISTS_SQL);
+      }
+      const filterCatIds = await resolveFilterServiceCategoryIds(normServiceIds);
+      if (filterCatIds.length > 0) {
+        conditions.push(`EXISTS (
+          SELECT 1 FROM StoreServices ss_sf
+          WHERE ss_sf.store_id = S.id
+            AND ss_sf.status = 'active'
+            AND ss_sf.service_category IN (:filterCatIds)
+        )`);
+        replacements.filterCatIds = filterCatIds;
+      }
+      const hasListFilters = conditions.some((c) => /R\.rating_avg|SS\.|Slots/.test(c));
 
       const whereClause = `WHERE ${conditions.join(" AND ")}`;
       const distanceOrder = lat && lng ? 'distance IS NULL, distance ASC' : 'S.id DESC';
@@ -3030,6 +3100,7 @@ WHERE S.status = 'active'
         rating: `rating DESC, ${distanceOrder}`,
         price_asc: `SS.servicePrice IS NULL, SS.servicePrice <= 0, SS.servicePrice ASC, ${distanceOrder}`,
         price_desc: `SS.servicePrice IS NULL, SS.servicePrice <= 0, SS.servicePrice DESC, ${distanceOrder}`,
+        earliest_slot: `SL.nextSlotToday IS NULL, SL.nextSlotToday ASC, SL.nextSlotTomorrow IS NULL, SL.nextSlotTomorrow ASC, ${distanceOrder}`,
         distance: distanceOrder,
       }[sort] || distanceOrder;
 
@@ -3140,6 +3211,7 @@ WHERE S.status = 'active'
 
       SL.nextSlotToday,
       SL.nextSlotTomorrow,
+      ${OPEN_NOW_EXISTS_SQL} AS isOpen,
 
       0 AS isFavorite,
 
@@ -3700,7 +3772,19 @@ END AS distance
       }
     );
   },
-  getUserFavourites: async (userId) => {
+  getUserFavourites: async (userId, { lat = null, lng = null } = {}) => {
+    const hasCoords = lat != null && lng != null && !isNaN(Number(lat)) && !isNaN(Number(lng));
+    const replacements = { userId };
+    let favDistanceSelect = "NULL AS distance";
+    if (hasCoords) {
+      replacements.latitude = Number(lat);
+      replacements.longitude = Number(lng);
+      favDistanceSelect = `
+        ST_Distance_Sphere(
+          PA.location,
+          POINT(:longitude, :latitude)
+        ) / 1000 AS distance`;
+    }
 
     // Aggregates are pre-grouped per store so joins cannot multiply rows
     // (the old flat join skewed the rating average).
@@ -3714,6 +3798,7 @@ END AS distance
       S.salon_image,
       S.is_premium,
       S.store_type,
+      S.services_provided_for,
 
       IFNULL(R.rating_avg, 0) AS rating,
       IFNULL(R.review_count, 0) AS reviewCount,
@@ -3731,12 +3816,18 @@ END AS distance
       PA.zipcode,
       PA.latitude,
       PA.longitude,
+      ${favDistanceSelect},
+
+      SL.nextSlotToday,
+      SL.nextSlotTomorrow,
+      ${OPEN_NOW_EXISTS_SQL} AS isOpen,
 
       1 AS isFavorite
 
     FROM Favourites F
     INNER JOIN Store S ON S.id = F.store_id
     LEFT JOIN PartnerAddress PA ON PA.store_id = S.id AND PA.status = 'active'
+    ${NEXT_SLOT_JOIN_SQL}
 
     LEFT JOIN (
       SELECT store_id, AVG(rating) AS rating_avg, COUNT(id) AS review_count
@@ -3797,7 +3888,7 @@ END AS distance
     ORDER BY S.id DESC
     `,
       {
-        replacements: { userId },
+        replacements,
         type: Sequelize.QueryTypes.SELECT
       }
     );
