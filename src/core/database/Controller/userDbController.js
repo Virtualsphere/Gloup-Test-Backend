@@ -4785,15 +4785,6 @@ END AS distance
             (SELECT AVG(r.rating) FROM Reviews r WHERE r.store_id = s.id AND r.status = 'active'),
             0
           ) AS store_rating,
-          (
-            SELECT COUNT(DISTINCT ss2.store_id)
-            FROM StoreServices ss2
-            JOIN Store s2 ON s2.id = ss2.store_id
-            WHERE ss2.service_name = ss.service_name
-              AND ss2.status = 'active'
-              AND s2.status = 'active'
-              AND s2.completion_status = 'completed'
-          ) AS salon_count,
           ${distanceSelect}
         FROM StoreServices ss
         JOIN Store s ON ss.store_id = s.id
@@ -4838,6 +4829,25 @@ END AS distance
           type: Sequelize.QueryTypes.SELECT,
         }),
       ]);
+
+      // How many salons offer each service on this page. One grouped query over the page's
+      // names (a per-row subquery runs for every match before LIMIT and is far too slow).
+      const names = [...new Set(rows.map((r) => r.service_name).filter(Boolean))];
+      if (names.length > 0) {
+        const counts = await connection.query(
+          `SELECT ss.service_name, COUNT(DISTINCT ss.store_id) AS salon_count
+           FROM StoreServices ss
+           JOIN Store s ON s.id = ss.store_id
+           WHERE ss.service_name IN (:names)
+             AND ss.status = 'active'
+             AND s.status = 'active'
+             AND s.completion_status = 'completed'
+           GROUP BY ss.service_name`,
+          { replacements: { names }, type: Sequelize.QueryTypes.SELECT }
+        );
+        const byName = new Map(counts.map((c) => [c.service_name, Number(c.salon_count) || 0]));
+        rows.forEach((r) => { r.salon_count = byName.get(r.service_name) || 0; });
+      }
 
       return { services: rows, total: countRow?.total || 0, page, limit };
     } catch (error) {
