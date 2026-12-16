@@ -4660,5 +4660,155 @@ END AS distance
       console.error("getStoreSlotSummary error:", error);
       throw Error.InternalError("Failed to fetch slot summary");
     }
+  },
+
+  /**
+   * Clusters active, completed partner stores into normalized (city, area)
+   * localities around (latitude, longitude), computing weighted locality
+   * centroids, exact spherical distance, and live salon counts.
+   */
+  getNearbyLocalitiesV2: async ({
+    latitude,
+    longitude,
+    radiusKm = 25,
+    limit = 8,
+    q = null,
+  }) => {
+    const lat = Number(latitude);
+    const lng = Number(longitude);
+    const safeRadiusKm = Math.min(100, Math.max(1, Number(radiusKm) || 25));
+    const safeLimit = Math.min(25, Math.max(1, Number(limit) || 8));
+    const trimmedQuery = typeof q === "string" ? q.trim() : "";
+
+    const cacheKey = `nearby_localities_v1_${lat.toFixed(2)}_${lng.toFixed(2)}_${safeRadiusKm}_${safeLimit}_${trimmedQuery.toLowerCase()}`;
+
+    return cacheAside(cacheKey, 180, async () => {
+      const queryWithinRadius = async (rKm) => {
+        const earthRadiusKm = 6371;
+        const latDelta = (rKm / earthRadiusKm) * (180 / Math.PI);
+        const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180));
+        const lngDelta = ((rKm / earthRadiusKm) * (180 / Math.PI)) / cosLat;
+
+        const replacements = {
+          latitude: lat,
+          longitude: lng,
+          minLat: lat - latDelta,
+          maxLat: lat + latDelta,
+          minLng: lng - lngDelta,
+          maxLng: lng + lngDelta,
+          radiusInMeters: rKm * 1000,
+          fetchLimit: safeLimit * 3,
+        };
+
+        let searchSql = "";
+        if (trimmedQuery) {
+          searchSql = " AND (LOWER(TRIM(PA.area)) LIKE :qLike OR LOWER(TRIM(PA.city)) LIKE :qLike)";
+          replacements.qLike = `%${trimmedQuery.toLowerCase()}%`;
+        }
+
+        const sql = `
+          SELECT
+            MAX(TRIM(PA.area)) AS area,
+            MAX(TRIM(PA.city)) AS city,
+            COUNT(DISTINCT S.id) AS salonCount,
+            AVG(CAST(PA.latitude AS DECIMAL(10,6))) AS centroidLat,
+            AVG(CAST(PA.longitude AS DECIMAL(10,6))) AS centroidLng,
+            MIN(ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude))) / 1000 AS minDistanceKm
+          FROM Store S
+          JOIN PartnerAddress PA
+            ON PA.store_id = S.id
+            AND PA.status = 'active'
+          WHERE
+            S.status = 'active'
+            AND S.completion_status = 'completed'
+            AND NULLIF(TRIM(PA.area), '') IS NOT NULL
+            AND NULLIF(TRIM(PA.city), '') IS NOT NULL
+            AND PA.latitude REGEXP '^-?[0-9]+(\\.[0-9]+)?$'
+            AND PA.longitude REGEXP '^-?[0-9]+(\\.[0-9]+)?$'
+            AND CAST(PA.latitude AS DECIMAL(10,6)) BETWEEN :minLat AND :maxLat
+            AND CAST(PA.longitude AS DECIMAL(10,6)) BETWEEN :minLng AND :maxLng
+            AND ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude)) <= :radiusInMeters
+            ${searchSql}
+          GROUP BY TRIM(LOWER(PA.city)), TRIM(LOWER(PA.area))
+          HAVING salonCount > 0
+          ORDER BY minDistanceKm ASC, salonCount DESC, area ASC
+          LIMIT :fetchLimit
+        `;
+
+        return sequelize.query(sql, {
+          replacements,
+          type: QueryTypes.SELECT,
+        });
+      };
+
+      let rows = await queryWithinRadius(safeRadiusKm);
+      if (rows.length === 0 && safeRadiusKm < 100) {
+        rows = await queryWithinRadius(100);
+      }
+
+      const haversineKm = (lat1, lon1, lat2, lon2) => {
+        const toRad = (deg) => (deg * Math.PI) / 180;
+        const dLat = toRad(lat2 - lat1);
+        const dLon = toRad(lon2 - lon1);
+        const a =
+          Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+          Math.cos(toRad(lat1)) *
+            Math.cos(toRad(lat2)) *
+            Math.sin(dLon / 2) *
+            Math.sin(dLon / 2);
+        return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      };
+
+      const normalizeLabel = (raw) =>
+        String(raw || "")
+          .trim()
+          .replace(/\s+/g, " ");
+
+      const qLower = trimmedQuery.toLowerCase();
+
+      return rows
+        .map((row) => {
+          const area = normalizeLabel(row.area);
+          const city = normalizeLabel(row.city);
+          const cLat = Number(row.centroidLat);
+          const cLng = Number(row.centroidLng);
+          const distKm = Number.isFinite(cLat) && Number.isFinite(cLng)
+            ? haversineKm(lat, lng, cLat, cLng)
+            : Number(row.minDistanceKm) || 0;
+          const roundedDist = Math.round(distKm * 10) / 10;
+          const prefixScore = qLower
+            ? area.toLowerCase().startsWith(qLower)
+              ? 2
+              : city.toLowerCase().startsWith(qLower)
+                ? 1
+                : 0
+            : 0;
+
+          return {
+            area,
+            city,
+            displayName: area,
+            latitude: Number.isFinite(cLat) ? Number(cLat.toFixed(6)) : lat,
+            longitude: Number.isFinite(cLng) ? Number(cLng.toFixed(6)) : lng,
+            distanceKm: roundedDist,
+            salonCount: Number(row.salonCount) || 0,
+            _prefixScore: prefixScore,
+          };
+        })
+        .sort((a, b) => {
+          if (b._prefixScore !== a._prefixScore) {
+            return b._prefixScore - a._prefixScore;
+          }
+          if (a.distanceKm !== b.distanceKm) {
+            return a.distanceKm - b.distanceKm;
+          }
+          if (b.salonCount !== a.salonCount) {
+            return b.salonCount - a.salonCount;
+          }
+          return a.area.localeCompare(b.area);
+        })
+        .slice(0, safeLimit)
+        .map(({ _prefixScore, ...item }) => item);
+    });
   }
 }

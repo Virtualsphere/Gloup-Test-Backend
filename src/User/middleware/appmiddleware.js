@@ -3867,4 +3867,36 @@ userappmiddleware.user = {
         }
     },
 
+    getNearbyLocalitiesV2: async ({ body }) => {
+        try {
+            const rawLat = body?.lat ?? body?.latitude;
+            const rawLng = body?.lng ?? body?.longitude;
+            const lat = Number(rawLat);
+            const lng = Number(rawLng);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+                throw badRequest("Valid lat and lng are required");
+            }
+
+            const radiusKm = body?.radiusKm != null ? Number(body.radiusKm) : 25;
+            const limit = body?.limit != null ? Number(body.limit) : 8;
+            const q = typeof body?.q === "string" ? body.q.trim() : null;
+
+            const localities = await userDbController.app.getNearbyLocalitiesV2({
+                latitude: lat,
+                longitude: lng,
+                radiusKm,
+                limit,
+                q,
+            });
+
+            return {
+                localities,
+            };
+        } catch (error) {
+            console.error("getNearbyLocalitiesV2 error:", error);
+            if (error.status) throw error;
+            throw Error.SomethingWentWrong(error.message || "Failed to fetch nearby localities");
+        }
+    },
+
 }
