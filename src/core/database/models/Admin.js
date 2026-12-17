@@ -195,6 +195,11 @@ Coupons.init({
     type: DataTypes.ENUM('active', 'inactive'),
     allowNull: true,
   },
+  // Servicecategory ids the coupon is limited to; null / [] = any service.
+  service_category_ids: {
+    type: DataTypes.JSON,
+    allowNull: true,
+  },
 }, {
   sequelize: connection,
   timestamps: false,

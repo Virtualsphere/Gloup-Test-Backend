@@ -105,12 +105,25 @@ export function extractCouponCityScope(coupon) {
   return [...found];
 }
 
+/** The coupon's service_category_ids as numbers ([] = not limited). */
+export function couponServiceCategoryIds(coupon) {
+  let raw = coupon?.service_category_ids;
+  if (typeof raw === "string") {
+    try {
+      raw = JSON.parse(raw);
+    } catch (_) {
+      raw = null;
+    }
+  }
+  return Array.isArray(raw) ? raw.map(Number).filter((n) => Number.isFinite(n)) : [];
+}
+
 /**
  * Checks whether a coupon is active at `now` and applicable to `storeCity` / `storeId`.
  */
 export function isCouponValidForContext(
   coupon,
-  { now = new Date(), storeCity = null, storeId = null } = {}
+  { now = new Date(), storeCity = null, storeId = null, serviceCategoryIds = null } = {}
 ) {
   if (!coupon || typeof coupon !== "object") return false;
   if (coupon.status && String(coupon.status).toLowerCase() !== "active") {
@@ -132,6 +145,14 @@ export function isCouponValidForContext(
   }
   if (storeId != null && Array.isArray(coupon.store_ids) && coupon.store_ids.length > 0) {
     if (!coupon.store_ids.map(Number).includes(Number(storeId))) return false;
+  }
+
+  // A coupon limited to some service categories needs one of them in the booking.
+  // When the caller doesn't know the services (null), it is not filtered.
+  const limitedTo = couponServiceCategoryIds(coupon);
+  if (limitedTo.length > 0 && Array.isArray(serviceCategoryIds)) {
+    const wanted = new Set(limitedTo);
+    if (!serviceCategoryIds.some((id) => wanted.has(Number(id)))) return false;
   }
 
   const scopedCities = extractCouponCityScope(coupon);

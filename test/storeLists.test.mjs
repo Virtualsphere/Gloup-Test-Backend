@@ -153,6 +153,40 @@ test("all-salons: favourites are per user, search is never cached, maxDistance f
   assert.equal(near.totalRecords, 2);
 });
 
+test("all-salons search: every word must be in one service, or in the salon name/area", async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  const split = await mkStore("Split Salon", 13.0827, 80.2707);
+  const spa = await mkStore("Spa House", 13.09, 80.28);
+  const named = await mkStore("Glamour", 13.095, 80.29);
+  await M.StoreServices.create({ store_id: split.id, service_name: "Hair Piece", amount: 100, discounted_amount: 100, status: "active", priority: 1 });
+  await M.StoreServices.create({ store_id: split.id, service_name: "SPA MANICURE", amount: 100, discounted_amount: 100, status: "active", priority: 1 });
+  await M.StoreServices.create({ store_id: spa.id, service_name: "Hair Spa", amount: 100, discounted_amount: 100, status: "active", priority: 1 });
+
+  const q = async (search) =>
+    (await controller.app.getAllSalons({ page: 1, limit: 10, lat: 13.0827, lng: 80.2707, search })).rawData.map((x) => x.name).sort();
+  assert.deepEqual(await q("hair spa"), ["Spa House"]);
+  assert.deepEqual(await q("glamour haircut"), ["Glamour"], "a salon-name word plus a service word in one service");
+  assert.deepEqual(await q("spa"), ["Spa House", "Split Salon"]);
+  assert.ok(named.id);
+});
+
+test("gender filter: a store_type that names no gender (\"Salon & Spa\") is shown for Male, Female and Unisex", async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  const spa = await mkStore("Glamour", 13.0827, 80.2707);
+  await spa.update({ store_type: "Salon & Spa" });
+  const men = await mkStore("Barber", 13.09, 80.28);
+  await men.update({ store_type: "Male only" });
+  const women = await mkStore("Parlour", 13.095, 80.29);
+  await women.update({ store_type: "Female only" });
+
+  const q = async (gender) =>
+    (await controller.app.getAllSalons({ page: 1, limit: 10, lat: 13.0827, lng: 80.2707, gender })).rawData.map((x) => x.name).sort();
+  assert.deepEqual(await q("male"), ["Barber", "Glamour"]);
+  assert.deepEqual(await q("female"), ["Glamour", "Parlour"]);
+  assert.deepEqual(await q("unisex"), ["Glamour"]);
+  assert.deepEqual(await q("male_only"), ["Barber"]);
+});
+
 test("a concurrent burst on a cold key hits MySQL once (single-flight)", async (t) => {
   if (skipReason) return t.skip(skipReason);
   await mkStore("Near One", 13.0827, 80.2707);

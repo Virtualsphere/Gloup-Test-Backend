@@ -42,6 +42,13 @@ import { isPaidBooking } from "../../core/utils/refunds.js";
 import { BANNER_ORDER, liveBannerWhere } from "../../core/utils/banners.js";
 
 
+
+// "service_ids" arrives as an array (body) or "1,2,3" (query string).
+const parseServiceIds = (raw) =>
+    (Array.isArray(raw) ? raw : String(raw ?? "").split(","))
+        .map((v) => Number(v))
+        .filter((n) => Number.isFinite(n) && n > 0);
+
 const admin = require('firebase-admin');
 
 
@@ -573,6 +580,25 @@ userappmiddleware.user = {
                 throw Error.SomethingWentWrong("Cannot reschedule a cancelled or completed booking");
             }
 
+            // Rescheduling closes 2 hours before the appointment, and the new
+            // slot must not already be in the past.
+            const [currentSlot, newSlot] = await Promise.all([
+                getbooking.slot_id
+                    ? userDbController.Models.Slots.findOne({ where: { id: getbooking.slot_id }, raw: true })
+                    : null,
+                body.slot_id
+                    ? userDbController.Models.Slots.findOne({ where: { id: body.slot_id }, raw: true })
+                    : null,
+            ]);
+            const currentAt = new Date(buildAppointmentDateTime(getbooking.booking_date, currentSlot?.from));
+            if (currentSlot && !Number.isNaN(currentAt.getTime()) && currentAt - new Date() < 2 * 60 * 60 * 1000) {
+                throw Error.BadRequest("Bookings can only be rescheduled up to 2 hours before the appointment");
+            }
+            const newAt = new Date(buildAppointmentDateTime(body.booking_date, newSlot?.from));
+            if (newSlot && !Number.isNaN(newAt.getTime()) && newAt <= new Date()) {
+                throw Error.BadRequest("Please pick a time slot that has not already passed");
+            }
+
             const response = await userDbController.app.updatebookingdate(body, user.id);
 
             if (!response) {
@@ -591,6 +617,7 @@ userappmiddleware.user = {
             };
         } catch (error) {
             ////console.log("🚀 ~ updatebooking: ~ error:", error)
+            if (error?.type === "ClientException" || error?.name === "ClientException") throw error;
             throw Error.SomethingWentWrong("could not update booking")
         }
     },
@@ -1510,6 +1537,12 @@ userappmiddleware.user = {
                     if (discount.usage_limit > 0 && usageCount >= discount.usage_limit) {
                         throw Error.BadRequest("Coupon usage limit exceeded");
                     }
+                    const bookedCategoryIds = await userDbController.app.getServiceCategoryIds(
+                        (services || []).map((s) => s.service_id)
+                    );
+                    if (!isCouponValidForContext(discount, { storeId: resolvedStoreId, serviceCategoryIds: bookedCategoryIds })) {
+                        throw Error.BadRequest("This coupon does not apply to the selected services");
+                    }
                     if (discount.discount_type === "percentage") {
                         couponDiscountApplied =
                             (calculatedSubTotal * discount.discount_value) / 100;
@@ -2330,9 +2363,12 @@ userappmiddleware.user = {
                 item.used_count = usageCount;
             }
 
+            const serviceCategoryIds = await userDbController.app.getServiceCategoryIds(
+                parseServiceIds(body?.service_ids ?? query?.service_ids)
+            );
             const now = new Date();
             const filteredCoupons = getcoupons.filter(coupon => {
-                if (!isCouponValidForContext(coupon, { now, storeCity, storeId })) {
+                if (!isCouponValidForContext(coupon, { now, storeCity, storeId, serviceCategoryIds })) {
                     return false;
                 }
                 if (parseInt(coupon.usage_limit) && parseInt(coupon.usage_limit) > 0) {
@@ -2354,7 +2390,10 @@ userappmiddleware.user = {
             const rawCity = body?.city ?? null;
             const storeCity = rawCity || (storeId ? await userDbController.app.getStoreCityById(storeId) : null);
 
-            if (!getcoupon || !isCouponValidForContext(getcoupon, { now: new Date(), storeCity, storeId })) {
+            const serviceCategoryIds = await userDbController.app.getServiceCategoryIds(
+                parseServiceIds(body?.service_ids)
+            );
+            if (!getcoupon || !isCouponValidForContext(getcoupon, { now: new Date(), storeCity, storeId, serviceCategoryIds })) {
                 void recordUserEvent({ userId: user?.id, event: "coupon_attempt_failed", couponCode: body?.code });
                 throw Error.BadRequest("The coupon is Invalid or has expired");
             }
@@ -3887,7 +3926,11 @@ userappmiddleware.user = {
             const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
             const defaultTill = `Till ${validEnd.getUTCDate()} ${months[validEnd.getUTCMonth()]}`;
 
-            const campaignTitle = cfg.title || banner?.name || "Festive Glow-Up";
+            // Admin-uploaded banners are auto-named "GloUp Special #129"; the row number is
+            // not something to show a customer.
+            const campaignTitle = cfg.title
+                || String(banner?.name || "").replace(/\s*#\d+\s*$/, "").trim()
+                || "Festive Glow-Up";
             const heroPriceLabel = cfg.heroPriceLabel || `₹${globalMinPrice ?? 9}`;
             const defaultPerks = [
                 {

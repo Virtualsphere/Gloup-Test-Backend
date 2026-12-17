@@ -11,15 +11,21 @@ function storeTypeColumn(column) {
     return `LOWER(TRIM(${column}))`;
 }
 
+// A store_type that names no gender ("Salon & Spa", "Spa", a blank) is open to
+// everyone, so it counts as unisex. Without this "Salon & Spa" salons vanished
+// whenever Male or Female was chosen.
+const GENDER_WORDS = "men|male|gents|women|female|ladies|woman|beauty parlo";
+
 function strictUnisexMatch(column) {
     const col = storeTypeColumn(column);
-    return `${col} IN ('unisex', 'unisex salon')`;
+    return `(${col} IN ('unisex', 'unisex salon') OR ${col} NOT REGEXP '${GENDER_WORDS}')`;
 }
 
 function maleTypeMatch(column) {
     const col = storeTypeColumn(column);
     return `(
-      ${col} IN ('unisex', 'unisex salon', 'male')
+      ${strictUnisexMatch(column)}
+      OR ${col} = 'male'
       OR ${col} REGEXP '^male( only)?$'
       OR (
         ${col} REGEXP 'men|gents|mens'
@@ -39,7 +45,8 @@ function strictFemaleTypeMatch(column) {
 function femaleTypeMatch(column) {
     const col = storeTypeColumn(column);
     return `(
-      ${col} IN ('unisex', 'unisex salon', 'female')
+      ${strictUnisexMatch(column)}
+      OR ${col} = 'female'
       OR ${col} REGEXP '^female( only)?$'
       OR ${col} REGEXP 'women|ladies|womens|woman'
       OR (

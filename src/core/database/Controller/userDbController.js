@@ -460,7 +460,7 @@ const HOME_CATEGORY_TO_SERVICE_IDS = {
   53: [12, 13],                  // Nails
   52: [17, 29, 31],              // Massage
   51: [3, 14, 15],               // Makeup
-  50: [4, 5, 10, 11],            // Styling
+  50: [4, 10],                   // Styling (Haircuts / Hair Spa are their own categories)
   49: [9, 24],                   // Threading
 };
 
@@ -471,7 +471,7 @@ const CATEGORY_KEYWORD_MAP = [
   [/nail|manicure|pedicure/, [12, 13]],
   [/massage|spa/, [11, 17, 29, 31]],
   [/makeup|bridal/, [3, 14, 15]],
-  [/styl|color|colour|keratin/, [4, 5, 10, 11]],
+  [/styl|color|colour|keratin/, [4, 10]],
   [/thread|eyebrow|wax/, [8, 9, 24]],
 ];
 
@@ -819,7 +819,7 @@ userDbController.app = {
           id: couponid,
           status: "active"
         },
-        attributes: ['id', 'usage_limit', 'discount_type', 'discount_value']
+        attributes: ['id', 'usage_limit', 'discount_type', 'discount_value', 'service_category_ids']
       })
     } catch (error) {
       throw Error.SomethingWentWrong();
@@ -846,6 +846,18 @@ userDbController.app = {
     } catch (error) {
       throw Error.SomethingWentWrong();
     }
+  },
+  /** Servicecategory ids of the given StoreServices ids (null when none are given). */
+  getServiceCategoryIds: async (serviceIds) => {
+    const ids = (Array.isArray(serviceIds) ? serviceIds : [])
+      .map(Number)
+      .filter((n) => Number.isFinite(n) && n > 0);
+    if (ids.length === 0) return null;
+    const rows = await connection.query(
+      "SELECT DISTINCT service_category FROM StoreServices WHERE id IN (:ids)",
+      { replacements: { ids }, type: Sequelize.QueryTypes.SELECT }
+    );
+    return rows.map((r) => Number(r.service_category)).filter((n) => Number.isFinite(n));
   },
   getStoreCityById: async (storeId) => {
     if (!storeId) return null;
@@ -2071,9 +2083,11 @@ ORDER BY a.booking_date DESC;`;
     try {
       let sql = `SELECT 
   ai.service_amount AS amount, 
+  ai.list_amount AS list_amount,
   ai.service_id AS service_id,
   s.service_name AS service_name,
   s.duration AS service_duration,
+  s.service_for AS service_for,
   ai.combo_id AS combo_id,
   c.combo AS combo_name,
   c.duration AS combo_duration,
@@ -2981,20 +2995,30 @@ WHERE S.status = 'active'
       // ✅ Search filter (supports salon name, area, city, service name, and "saloon" typo)
       const searchTokens = tokenizeSearchTerms(search);
       if (searchTokens.length > 0) {
-        const tokenClauses = searchTokens.map((tok, idx) => {
-          const param = `searchTok_${idx}`;
-          replacements[param] = `%${escapeLikePattern(tok)}%`;
+        // Every word must be found, and the service words in the SAME service:
+        // "hair spa" used to match a salon with a "Hair Piece" and, separately,
+        // a "SPA MANICURE". A word may also be found in the salon name, area or city.
+        const tokenCond = (tok, withService) => {
+          const param = `searchTok_${tok}`;
           return `(
             S.name LIKE :${param} ESCAPE '!'
             OR PA.area LIKE :${param} ESCAPE '!'
             OR PA.city LIKE :${param} ESCAPE '!'
-            OR S.id IN (
-              SELECT store_id FROM StoreServices
-              WHERE service_name LIKE :${param} ESCAPE '!' AND status = 'active'
-            )
+            ${withService ? `OR ssm.service_name LIKE :${param} ESCAPE '!'` : ""}
           )`;
+        };
+        searchTokens.forEach((tok, idx) => {
+          replacements[`searchTok_${idx}`] = `%${escapeLikePattern(tok)}%`;
         });
-        conditions.push(tokenClauses.join(" AND "));
+        const idxs = searchTokens.map((_, idx) => idx);
+        conditions.push(`(
+          (${idxs.map((i) => tokenCond(i, false)).join(" AND ")})
+          OR EXISTS (
+            SELECT 1 FROM StoreServices ssm
+            WHERE ssm.store_id = S.id AND ssm.status = 'active'
+              AND ${idxs.map((i) => tokenCond(i, true)).join(" AND ")}
+          )
+        )`);
       }
 
       // ✅ Category filter ('all' means unfiltered; resolves home `category` IDs to `Servicecategory` IDs)
