@@ -3359,9 +3359,12 @@ userappmiddleware.user = {
 
             const couponsWithUsage = await Promise.all(couponPromises);
 
+            const serviceCategoryIds = await userDbController.app.getServiceCategoryIds(
+                parseServiceIds(req.query?.service_ids ?? req.body?.service_ids)
+            );
             const now = new Date();
             const filteredCoupons = couponsWithUsage.filter(coupon => {
-                if (!isCouponValidForContext(coupon, { now, storeCity, storeId })) {
+                if (!isCouponValidForContext(coupon, { now, storeCity, storeId, serviceCategoryIds })) {
                     return false;
                 }
                 const limit = Number(coupon.usage_limit);
