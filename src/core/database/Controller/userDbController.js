@@ -859,6 +859,32 @@ userDbController.app = {
     );
     return rows.map((r) => Number(r.service_category)).filter((n) => Number.isFinite(n));
   },
+  /**
+   * How many of a salon's active reviews talk about each topic (Figma review
+   * buttons: "Hygiene · 212", "On time · 180"). Topics come from words in the
+   * review text; only topics that are mentioned are returned, most-mentioned first.
+   */
+  getReviewTopicCounts: async (storeId) => {
+    const TOPICS = [
+      ["hygiene", "Hygiene", ["clean", "hygien", "sanit"]],
+      ["on_time", "On time", ["punctual", "on time", "on-time", "zero waiting", "no wait", "quick"]],
+      ["staff", "Staff", ["staff", "stylist", "team", "courteous", "polite", "welcoming", "friendly", "skilled"]],
+      ["value", "Value", ["pricing", "price", "rupee", "worth", "value", "afford"]],
+      ["ambience", "Ambience", ["ambiance", "ambience", "lounge", "music", "decor"]],
+    ];
+    const selects = TOPICS.map(([key, , words]) => {
+      const cond = words.map((w) => `LOWER(review_description) LIKE '%${w}%'`).join(" OR ");
+      return `SUM(CASE WHEN ${cond} THEN 1 ELSE 0 END) AS ${key}`;
+    }).join(", ");
+    const [row] = await connection.query(
+      `SELECT ${selects} FROM Reviews WHERE store_id = :storeId AND status = 'active' AND review_description IS NOT NULL`,
+      { replacements: { storeId }, type: Sequelize.QueryTypes.SELECT }
+    );
+    return TOPICS
+      .map(([key, label]) => ({ key, label, count: Number(row?.[key] || 0) }))
+      .filter((t) => t.count > 0)
+      .sort((a, b) => b.count - a.count);
+  },
   getStoreCityById: async (storeId) => {
     if (!storeId) return null;
     try {
@@ -3195,8 +3221,8 @@ WHERE S.status = 'active'
                    'serviceCategory', ss.service_category,
                    'categoryName', sc.name,
                    'categoryImage', CASE
-                     WHEN sc.imageKey LIKE 'http%' THEN sc.imageKey
-                     WHEN sc.imageKey IS NOT NULL AND sc.imageKey != '' THEN CONCAT('https://storage.googleapis.com/gloup-images/', TRIM(LEADING '/' FROM sc.imageKey))
+                     WHEN COALESCE(NULLIF(ss.image, ''), sc.imageKey) LIKE 'http%' THEN COALESCE(NULLIF(ss.image, ''), sc.imageKey)
+                     WHEN COALESCE(NULLIF(ss.image, ''), sc.imageKey) IS NOT NULL AND COALESCE(NULLIF(ss.image, ''), sc.imageKey) != '' THEN CONCAT('https://storage.googleapis.com/gloup-images/', TRIM(LEADING '/' FROM COALESCE(NULLIF(ss.image, ''), sc.imageKey)))
                      ELSE NULL
                    END
                  )
@@ -3985,7 +4011,8 @@ END AS distance
           S.service_for,
           S.service_category,
           C.name AS category_name,
-          C.imageKey AS category_image,
+          -- the service's own picture wins; otherwise its category picture
+          COALESCE(NULLIF(S.image, ''), C.imageKey) AS category_image,
 
           -- Popular status (only curated important/featured services, not every priority > 0)
           CASE
@@ -4801,8 +4828,8 @@ END AS distance
           s.images AS store_images,
           sc.name AS category_name,
           CASE
-            WHEN sc.imageKey LIKE 'http%' THEN sc.imageKey
-            WHEN sc.imageKey IS NOT NULL AND sc.imageKey != '' THEN CONCAT('https://storage.googleapis.com/gloup-images/', TRIM(LEADING '/' FROM sc.imageKey))
+            WHEN COALESCE(NULLIF(ss.image, ''), sc.imageKey) LIKE 'http%' THEN COALESCE(NULLIF(ss.image, ''), sc.imageKey)
+            WHEN COALESCE(NULLIF(ss.image, ''), sc.imageKey) IS NOT NULL AND COALESCE(NULLIF(ss.image, ''), sc.imageKey) != '' THEN CONCAT('https://storage.googleapis.com/gloup-images/', TRIM(LEADING '/' FROM COALESCE(NULLIF(ss.image, ''), sc.imageKey)))
             ELSE NULL
           END AS category_image,
           COALESCE(

@@ -407,6 +407,11 @@ StoreServices.init({
     type: DataTypes.ENUM('male', 'female', 'unisex'),
     allowNull: true,
   },
+  // Optional picture of this one service; the category picture is used when empty.
+  image: {
+    type: DataTypes.STRING(512),
+    allowNull: true,
+  },
   tier_discounts: {
     type: DataTypes.JSON,
     allowNull: true,

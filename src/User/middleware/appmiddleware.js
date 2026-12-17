@@ -3162,7 +3162,8 @@ userappmiddleware.user = {
                 slots,
                 amenities,
                 ratingData,
-                workingHours
+                workingHours,
+                reviewTopics
             ] = await Promise.all([
                 userDbController.app.getStoreBasicDetailsv2(store_id),
                 userDbController.app.getStoreServicesv2(store_id, sex),
@@ -3172,7 +3173,8 @@ userappmiddleware.user = {
                 userDbController.app.getSlotsv2(store_id),
                 userDbController.app.getAmenitiesv2(store_id),
                 userDbController.app.getRatingSummaryv2(store_id),
-                userDbController.app.getWorkingHoursv2(store_id)
+                userDbController.app.getWorkingHoursv2(store_id),
+                userDbController.app.getReviewTopicCounts(store_id).catch(() => [])
             ]);
 
             if (!store) {
@@ -3194,17 +3196,20 @@ userappmiddleware.user = {
                 }))
                 : services;
 
-            return formatSalonResponse({
-                store,
-                services: pricedServices,
-                stylists,
-                reviews,
-                languages,
-                slots,
-                amenities,
-                ratingData,
-                workingHours
-            });
+            return {
+                ...formatSalonResponse({
+                    store,
+                    services: pricedServices,
+                    stylists,
+                    reviews,
+                    languages,
+                    slots,
+                    amenities,
+                    ratingData,
+                    workingHours
+                }),
+                reviewTopics,
+            };
 
         } catch (error) {
             throw Error.SomethingWentWrong(error.message);

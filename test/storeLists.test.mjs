@@ -187,6 +187,28 @@ test("gender filter: a store_type that names no gender (\"Salon & Spa\") is show
   assert.deepEqual(await q("male_only"), ["Barber"]);
 });
 
+test("review topics: counts reviews that mention hygiene, punctuality, staff, value", async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  const s = await mkStore("Topics", 13.0827, 80.2707);
+  const u = await mkUser("R");
+  const texts = [
+    "Clean studio, punctual slot start, and skilled stylists.",
+    "Clean and hygienic. Worth every rupee!",
+    "Okay haircut.",
+  ];
+  for (const review_description of texts) {
+    await M.Reviews.create({ store_id: s.id, user_id: u.id, rating: 5, status: "active", review_description });
+  }
+  const topics = await controller.app.getReviewTopicCounts(s.id);
+  const byKey = Object.fromEntries(topics.map((x) => [x.key, x.count]));
+  assert.equal(byKey.hygiene, 2);
+  assert.equal(byKey.on_time, 1);
+  assert.equal(byKey.staff, 1);
+  assert.equal(byKey.value, 1);
+  assert.equal(byKey.ambience, undefined, "unmentioned topics are left out");
+  assert.equal(topics[0].key, "hygiene", "most-mentioned first");
+});
+
 test("a concurrent burst on a cold key hits MySQL once (single-flight)", async (t) => {
   if (skipReason) return t.skip(skipReason);
   await mkStore("Near One", 13.0827, 80.2707);
