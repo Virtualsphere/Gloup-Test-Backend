@@ -4,6 +4,7 @@ const rateLimit = require("express-rate-limit");
 import { UserAuthenticate, WebAuthenticate, OptionalUserAuthenticate } from "../controller/userauthcontroller.js";
 import { upload, profileimage } from "../../core/utils/imageResizer.js";
 import { addfavourites, addreview, addtocart, getAllSalons, toggleFavourite, getFavourites, getTopSalons, getMapMarkersClustered, addwallet, create_order_wallet, createorder, deletefavourites, deletereview, deleteuser, getactiveactivecoupons, getallappoinments, getallcategory, getallreview, getallstores, getbanner, getfavourites, getinvitecode, getnearbystores, getnotification, getNotificationsV2, getprofile, getslotsbydate, getstorebycategory, getstorebyid, getstorebysearch, getstorebyservices, gettransactions, getwalletamount, initiaterefund, paymentsucssess, topsaloons, updatebooking, updaterating, validatecoupon, verifyinvitecode, createInternalOrder, createRazorpayOrder, getnearbystoresv2, getBannerV2, getBannerOffersV2, fetchAllCategoryV2, getstoredetailsv2, getactivecouponv2, getWelcomeOfferV2, addGuestDetails, getGuestDetails, getSlotStatusV2, getStoreHolidaysV2, getStoreSlotSummaryV2, getReviewsV2, updateReviewV2, deleteReviewV2, getProfileV2, updateProfileV2, deleteUserV2, updateGuestDetails, createOrderV2, createRazorpayOrderV2, paymentsuccessV2, cancelPendingOrderV2, getTopCategoryServicesBySex, getStoresByServiceCategory, searchServices, userHeartbeat, saveLocationV2, getNearbyLocalitiesV2, getPendingReviewsV2, saveAppEventsV2, saveAttributionV2, saveFeedbackV2 } from "../controller/userappcontroller.js";
+import { publicFeatures } from "../../core/utils/featureFlags.js";
 import { trackScreen } from "../../core/utils/appUsageTracker.js";
 import { appRoutes } from "../../Partner/routes/partnerapproutes.js";
 import { User } from "../../core/database/models/User.js";
@@ -119,6 +120,11 @@ approutes.get("/v2/home/welcome-offer", UserAuthenticate, trackScreen("home"), g
 approutes.get("/v2/getslotstatus", trackScreen("slots"), getSlotStatusV2);
 approutes.get("/v2/store/holidays", getStoreHolidaysV2);
 approutes.get("/v2/store/slot-summary", getStoreSlotSummaryV2);
+// Release switches for the user app (public, no auth: read before login).
+approutes.get("/v2/config", (req, res) => {
+  res.set("Cache-Control", "public, max-age=60");
+  res.json({ success: true, data: { features: publicFeatures() } });
+});
 // Reviews 
 approutes.get("/v2/reviews", UserAuthenticate, trackScreen("reviews"), getReviewsV2);
 approutes.get("/v2/pending-reviews", UserAuthenticate, getPendingReviewsV2);
