@@ -16,6 +16,7 @@ import { creditUserWallet, debitUserWallet, debitUpToUserWallet, InsufficientFun
 import { creditVerifiedTopUp, registerTopUpOrder, TopUpError } from "../../core/services/walletTopupService.js";
 import { verifyPayment } from "../../core/services/razorpayVerify.js";
 import { finalizeBookingPayment } from "../../core/services/bookingPaymentService.js";
+import { deriveBillLines } from "../../core/services/billLines.js";
 import { withBookingReservation, SlotFullError, SlotNotFoundError, CouponLimitError } from "../../core/services/bookingGuards.js";
 import axios from "axios";
 import { formatNearbyStores, formatSalonList, formatTopSalons, formatSalonResponse, formatCouponResponse, formatWelcomeOffer, formatReviewListV2 } from "../../core/services/ResponseFormatter.js";
@@ -1597,9 +1598,12 @@ userappmiddleware.user = {
                         is_wallet: walletDeduction > 0 ? 1 : 0,
                         wallet_used: walletDeduction,
                         is_discounted: is_discounted,
-                        discounted_amount: couponDiscountApplied,
+                        // Stored in the legacy shape the admin panel, invoices and the partner
+                        // app read: price after the coupon (ex-GST) and GST as a percentage.
+                        // The user app gets coupon_discount / gst_amount derived from these.
+                        discounted_amount: finalTotal,
                         discount_id: discount_id,
-                        gst: gstAmount,
+                        gst: GST_RATE * 100,
                         platform_fee: platformFeeAmount,
                         status: "booked",
                         booking_for: booking_for || "myself",
@@ -2072,6 +2076,8 @@ userappmiddleware.user = {
             for (const item of appoinments) {
 
                 const getservices = await userDbController.app.getservicebyappoinment(item.id);
+                Object.assign(item, deriveBillLines(item, getservices));
+
                 const new_data = {
                     common_data: item,
                     items: getservices
