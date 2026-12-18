@@ -3002,7 +3002,7 @@ WHERE S.status = 'active'
       ? serviceIds.map((v) => String(v).trim()).filter(Boolean).sort()
       : [];
     const filterKey = `${sort ?? ''}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}_${maxDistance ?? ''}_${openNow ? 1 : 0}_${normServiceIds.join('-')}`;
-    const cacheKey = `salons_v15_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
+    const cacheKey = `salons_v16_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
 
     // Shared cache without per-user data (see getNearbyStoresv2). Free-text
     // search keys are unbounded, so they bypass the cache instead of filling Redis.
@@ -3161,7 +3161,7 @@ WHERE S.status = 'active'
     ) R ON R.store_id = S.id
     `;
       const searchServiceCond = searchTokens.length > 0
-        ? `(${searchTokens.map((_, idx) => `ss.service_name LIKE :searchTok_${idx} ESCAPE '!'`).join(" OR ")})`
+        ? `(${searchTokens.map((_, idx) => `ss.service_name LIKE :searchTok_${idx} ESCAPE '!'`).join(" AND ")})`
         : "";
       const categoryServiceCond = resolvedCatIds.length > 0
         ? "ss.service_category IN (:categoryIds)"

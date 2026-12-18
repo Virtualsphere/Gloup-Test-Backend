@@ -15,6 +15,25 @@ import { invalidateUserCacheAfter } from "../utils/userCache.js";
  * commits or rolls back together with the booking / refund it belongs to.
  */
 
+/**
+ * Short wallet history line, "Paid · Kutz & Kurls · GLU-5622": the app shows the
+ * first two parts as the title and the booking number under it.
+ */
+export async function walletBookingLabel(kind, storeId, bookingId, transaction) {
+    let name = "";
+    try {
+        const rows = await connection.query("SELECT `name` FROM `Store` WHERE `id` = :id", {
+            replacements: { id: storeId },
+            type: Sequelize.QueryTypes.SELECT,
+            transaction,
+        });
+        name = String(rows?.[0]?.name || "").trim();
+    } catch (_) {
+        // The history line is cosmetic; never fail a payment over it.
+    }
+    return [kind, name, `GLU-${bookingId}`].filter(Boolean).join(" · ");
+}
+
 export class InsufficientFundsError extends Error {
     constructor(message = "Insufficient wallet balance") {
         super(message);

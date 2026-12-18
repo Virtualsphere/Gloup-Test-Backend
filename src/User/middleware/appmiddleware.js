@@ -40,6 +40,7 @@ import { parseLocation, recordUserLocation } from "../../core/utils/userLocation
 import { buildAppointmentDateTime } from "../../core/schema/formats.js";
 import { isPaidBooking } from "../../core/utils/refunds.js";
 import { BANNER_ORDER, liveBannerWhere } from "../../core/utils/banners.js";
+import { normalizeWeekday, weekdayName } from "../../core/utils/storeHolidays.js";
 
 
 
@@ -3180,6 +3181,18 @@ userappmiddleware.user = {
             if (!store) {
                 throw Error.NotFound("Salon not found");
             }
+            // A weekly-off day has no opening hours (the booking page already says "Closed").
+            const weeklyOff = await userDbController.Models.StoreWeeklyHolidays.findAll({
+                where: { store_id },
+                attributes: ["weekday"],
+                raw: true,
+            }).catch(() => []);
+            const weeklyOffNames = new Set(
+                weeklyOff.map((w) => weekdayName(normalizeWeekday(w.weekday))).filter(Boolean)
+            );
+            const openSlots = Array.isArray(slots)
+                ? slots.filter((sl) => !weeklyOffNames.has(sl.day))
+                : slots;
             if (user?.id) void recordUserEvent({ userId: user.id, event: "salon_view", storeId: store_id });
             console.log("Raw languages from DB:", languages);
 
@@ -3203,7 +3216,7 @@ userappmiddleware.user = {
                     stylists,
                     reviews,
                     languages,
-                    slots,
+                    slots: openSlots,
                     amenities,
                     ratingData,
                     workingHours
@@ -3779,9 +3792,19 @@ userappmiddleware.user = {
             let globalMinPrice = null;
             let globalMaxDiscount = 0;
 
+            // A banner can be about one service ("Haircut ₹49"): campaign_config.serviceKeywords
+            // keeps only the services whose name contains one of the words.
+            const serviceKeywords = (Array.isArray(cfg.serviceKeywords) ? cfg.serviceKeywords : [])
+                .map((k) => String(k).trim().toLowerCase())
+                .filter(Boolean);
+            const matchesBanner = (s) =>
+                serviceKeywords.length === 0 ||
+                serviceKeywords.some((k) => String(s.name || "").toLowerCase().includes(k));
+
             const enriched = baseFormatted.map((formatted, idx) => {
                 const rawStore = rawData[idx] || {};
                 const services = parseRawServices(rawStore.servicesList)
+                    .filter(matchesBanner)
                     .map((s) => {
                         const orig = Number(s.price ?? s.discountedPrice ?? 0);
                         const disc = Number(s.discountedPrice ?? s.price ?? orig);

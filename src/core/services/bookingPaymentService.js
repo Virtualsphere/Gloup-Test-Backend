@@ -3,7 +3,7 @@ import { connection } from "../database/connection.js";
 import * as Models from "../database/models/index.js";
 import { syncUserLoyaltyStatus } from "./loyalty.js";
 import { SLOT_OCCUPANCY_SQL } from "./slotOccupancy.js";
-import { creditStoreWallet, debitUserWallet } from "./walletService.js";
+import { creditStoreWallet, debitUserWallet, walletBookingLabel } from "./walletService.js";
 import { invalidateUserCacheAfter } from "../utils/userCache.js";
 
 const PAID = ["success", "sucssess"];
@@ -101,7 +101,7 @@ export async function finalizeBookingPayment(
                 await debitUserWallet({
                     userId: appointment.user_id,
                     amount: walletUsed,
-                    description: `Paid via GloUp Wallet for booking GLU-${appointment.id}`,
+                    description: await walletBookingLabel("Paid", appointment.store_id, appointment.id, t),
                     transaction: t,
                 });
             }

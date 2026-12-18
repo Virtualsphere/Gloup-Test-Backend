@@ -3,7 +3,7 @@ import { Op } from "sequelize";
 import { connection } from "../database/connection.js";
 import * as Models from "../database/models/index.js";
 import { bookingPaidAmount, closeRefundRequests, isPaidBooking, isWalletPaid } from "../utils/refunds.js";
-import { creditUserWallet } from "./walletService.js";
+import { creditUserWallet, walletBookingLabel } from "./walletService.js";
 import {
     sendBookingRefundCreditedWhatsApp,
     sendBookingRefundWalletWhatsApp,
@@ -297,7 +297,7 @@ export async function refundToWallet({ bookingId, adminId = null }, { client = n
         await creditUserWallet({
             userId: booking.user_id,
             amount,
-            description: `Refund for booking #${bookingId}`,
+            description: await walletBookingLabel("Refund", booking.store_id, bookingId, t),
             transaction: t,
         });
         await closeRefundRequests(bookingId, t);

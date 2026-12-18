@@ -142,12 +142,12 @@ test("all-salons: favourites are per user, search is never cached, maxDistance f
   assert.equal(Number(flags(sa)["Near One"]), 1);
   assert.equal(Number(flags(sb)["Near One"]), 0);
   assert.equal(sa.totalRecords, 3);
-  const keys = await redis.keys("salons_v15_*");
+  const keys = await redis.keys("salons_v16_*");
   assert.equal(keys.length, 1);
   assert.ok(!(await redis.get(keys[0])).includes('"isFavorite":1'));
 
   await q(a.id, { search: "Near" });
-  assert.equal((await redis.keys("salons_v15_*")).length, 1, "search results are not cached");
+  assert.equal((await redis.keys("salons_v16_*")).length, 1, "search results are not cached");
 
   const near = await q(a.id, { maxDistance: 5 });
   assert.equal(near.totalRecords, 2);
