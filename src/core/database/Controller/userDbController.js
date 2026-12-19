@@ -4819,6 +4819,7 @@ END AS distance
           ss.service_name,
           ss.amount,
           ss.discounted_amount,
+          ss.fake_price,
           ss.tier_discounts,
           ss.service_category,
           ss.duration,

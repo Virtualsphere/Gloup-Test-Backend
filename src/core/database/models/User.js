@@ -1006,7 +1006,7 @@ user_transaction_logs.init({
     allowNull: true
   },
   transaction_amount: {
-    type: DataTypes.BIGINT,
+    type: DataTypes.DECIMAL(10, 2),
     allowNull: true
   },
   description: {

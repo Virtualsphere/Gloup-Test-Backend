@@ -11,6 +11,7 @@ var CryptoJS = require("crypto-js");
 import dotenv from "dotenv";
 import { addfavourites, deletereview, getwalletamount, initiaterefund, topsaloons } from "../controller/userappcontroller.js";
 import { connection } from "../../core/database/connection.js";
+import { Sequelize } from "sequelize";
 import { sendBookingConfirmedNotifications } from "../../core/utils/bookingNotifications.js";
 import { creditUserWallet, debitUserWallet, debitUpToUserWallet, InsufficientFundsError } from "../../core/services/walletService.js";
 import { creditVerifiedTopUp, registerTopUpOrder, TopUpError } from "../../core/services/walletTopupService.js";
@@ -41,6 +42,7 @@ import { buildAppointmentDateTime } from "../../core/schema/formats.js";
 import { isPaidBooking } from "../../core/utils/refunds.js";
 import { BANNER_ORDER, liveBannerWhere } from "../../core/utils/banners.js";
 import { normalizeWeekday, weekdayName } from "../../core/utils/storeHolidays.js";
+import { refundToWallet } from "../../core/services/bookingRefundService.js";
 
 
 
@@ -547,6 +549,18 @@ userappmiddleware.user = {
                     throw Error.SomethingWentWrong();
                 }
 
+                // A wallet refund is instant (Help & support says so): credit it now
+                // instead of waiting for an admin. If it fails, the request stays
+                // open for the admin panel, as before.
+                if (refund.is_wallet) {
+                    try {
+                        await refundToWallet({ bookingId: get_ordrer.id });
+                        return "Your booking is cancelled and the refund is in your GloUp wallet.";
+                    } catch (walletError) {
+                        console.error(`[Refund] instant wallet refund failed for booking ${get_ordrer.id}:`, walletError?.message || walletError);
+                    }
+                }
+
                 return "Your order has been cancelled and a refund will be processed within 3 to 5 business days.";
 
             } else {
@@ -630,8 +644,32 @@ userappmiddleware.user = {
                 return [];
             }
 
-            return transactions.map((raw) => {
-                const item = raw.get ? raw.get({ plain: true }) : { ...raw };
+            const items = transactions.map((raw) => (raw.get ? raw.get({ plain: true }) : { ...raw }));
+
+            // Older rows say "Paid via GloUp Wallet for booking GLU-5621" or
+            // "Refund for booking #5620"; show them as "Paid · Salon · GLU-5621"
+            // like new ones (Figma 31).
+            const legacy = /^(Paid via GloUp Wallet for booking GLU-|Refund for booking #)(\d+)$/;
+            const bookingIds = [...new Set(items
+                .map((it) => String(it.description || "").trim().match(legacy)?.[2])
+                .filter(Boolean)
+                .map(Number))];
+            const storeNames = new Map();
+            if (bookingIds.length > 0) {
+                const rows = await connection.query(
+                    "SELECT a.id, s.name FROM appointments a JOIN Store s ON s.id = a.store_id WHERE a.id IN (:ids)",
+                    { replacements: { ids: bookingIds }, type: Sequelize.QueryTypes.SELECT }
+                ).catch(() => []);
+                for (const r of rows) storeNames.set(Number(r.id), String(r.name || "").trim());
+            }
+
+            return items.map((item) => {
+                const match = String(item.description || "").trim().match(legacy);
+                if (match) {
+                    const id = Number(match[2]);
+                    const kind = match[1].startsWith("Paid") ? "Paid" : "Refund";
+                    item.description = [kind, storeNames.get(id), `GLU-${id}`].filter(Boolean).join(" · ");
+                }
                 const rawDate = item.date;
                 return {
                     ...item,

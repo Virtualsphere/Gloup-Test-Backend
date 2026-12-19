@@ -752,7 +752,9 @@ const buildOfferBadge = (servicesList, pricingCtx = null) => {
       }
     }
     if (!best) return null;
-    return { ...best, label: `${best.percent}% OFF` };
+    // Figma 03: "50% OFF up to ₹100" — the cap is the most this offer saves.
+    const cap = best.flat > 0 ? ` up to ₹${best.flat.toLocaleString("en-IN")}` : "";
+    return { ...best, label: `${best.percent}% OFF${cap}` };
   } catch (e) {
     return null;
   }
