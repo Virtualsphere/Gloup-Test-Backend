@@ -23,6 +23,21 @@ export class partnerauthmiddleware { }
 
 const MAX_OTP_ATTEMPTS = 3;
 
+// Demo partner login for UAT and store review: the same DEMO_AUTH_ENABLED switch
+// as the customer app, so it does nothing where demo login is off. The phones
+// get a fixed OTP (DEMO_AUTH_OTP, default 1234) and no SMS is sent.
+export function demoPartnerAuth(phone) {
+  const enabled = String(process.env.DEMO_AUTH_ENABLED || "").toLowerCase() === "true";
+  const phones = String(process.env.DEMO_PARTNER_PHONES || "9999999998")
+    .split(",")
+    .map((p) => normalizeIndianPhone(p))
+    .filter(Boolean);
+  return {
+    isDemo: enabled && phones.includes(normalizeIndianPhone(phone)),
+    otp: String(process.env.DEMO_AUTH_OTP || "1234").trim(),
+  };
+}
+
 function normalizeIndianPhone(raw) {
   let digits = String(raw || "").replace(/\D/g, "");
   if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
@@ -62,6 +77,13 @@ partnerauthmiddleware.auth = {
     body.phone = normalizedPhone;
     console.log("🔍 [DEBUG] Starting otp_login process for phone:", normalizedPhone);
     const userFound = await partnerDbController.auth.checkPhoneExists(body);
+
+    if (demoPartnerAuth(normalizedPhone).isDemo && userFound) {
+      // Demo partner: no SMS, but the OTP window opens as usual.
+      userFound.expiry = Number(Date.now()) + 300000;
+      await partnerDbController.auth.createOTPExpiry(userFound);
+      return "Otp Sent Successfully";
+    }
     
     if (userFound != null && userFound != undefined && Object.keys(userFound).length != 0) {
       console.log("🔍 [DEBUG] Existing user found. Status:", userFound.status);
@@ -170,7 +192,10 @@ partnerauthmiddleware.auth = {
 
       if (expiryTime > 0 && expired <= expiryMinutes) {
         // Real OTP verify via MSG91
-        let verifyMsg = await messagingFunction.verifyOTP(body);
+        const demo = demoPartnerAuth(normalizedPhone);
+        let verifyMsg = demo.isDemo
+          ? { data: { type: String(body?.otp ?? "").trim() === demo.otp ? "success" : "error" } }
+          : await messagingFunction.verifyOTP(body);
         console.log("🔍 [OTP] Verify result:", verifyMsg.data);
 
         if (verifyMsg.data.type == "success") {
