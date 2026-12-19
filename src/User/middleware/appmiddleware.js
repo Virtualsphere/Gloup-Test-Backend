@@ -3866,6 +3866,7 @@ userappmiddleware.user = {
                     })
                     .filter((s) => s && s.name.length > 0)
                     .sort((a, b) => {
+                        if (serviceKeywords.length > 0) return a.discountedPrice - b.discountedPrice;
                         if ((a.discountedPrice <= 9) !== (b.discountedPrice <= 9)) {
                             return a.discountedPrice <= 9 ? -1 : 1;
                         }
@@ -3878,7 +3879,9 @@ userappmiddleware.user = {
                 const discountedOnly = services.filter(
                     (s) => s.discountedPrice < s.price || s.discountedPrice <= 9
                 );
-                const dealSource = discountedOnly.length > 0 ? discountedOnly : services;
+                const dealSource = serviceKeywords.length > 0 || discountedOnly.length === 0
+                    ? services
+                    : discountedOnly;
                 const featuredDeals = dealSource.slice(0, 2);
                 const topDeal = dealSource[0] || null;
                 const remainingCount = Math.max(0, dealSource.length - 1);
@@ -3961,7 +3964,12 @@ userappmiddleware.user = {
                     break;
             }
 
-            switch (String(sort || "biggest_discount").toLowerCase()) {
+            // A one-service banner ("Head massage ₹199") lists the cheapest first,
+            // so the price on the banner is what the user sees at the top.
+            const effectiveSort = serviceKeywords.length > 0 && String(sort || "biggest_discount").toLowerCase() === "biggest_discount"
+                ? "price_asc"
+                : sort;
+            switch (String(effectiveSort || "biggest_discount").toLowerCase()) {
                 case "nearest":
                 case "distance":
                     filtered.sort((a, b) => (a.distance ?? 999) - (b.distance ?? 999));
