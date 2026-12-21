@@ -27,6 +27,7 @@ async function main() {
     const status = await migrationStatus();
     console.log("Executed:\n ", status.executed.join("\n  ") || "(none)");
     console.log("Pending:\n ", status.pending.join("\n  ") || "(none)");
+    if (arg === "--check" && status.pending.length) process.exitCode = 1;
     return;
   }
 
