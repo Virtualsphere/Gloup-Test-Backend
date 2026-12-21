@@ -4027,11 +4027,7 @@ userappmiddleware.user = {
                 },
             ];
 
-            const defaultCollage = [
-                "http://169.58.105.116:5678/upload/figma-home/cat_facial.jpg",
-                "http://169.58.105.116:5678/upload/figma-home/cat_nails.jpg",
-                "http://169.58.105.116:5678/upload/figma-home/cat_styling.jpg",
-            ];
+            const defaultCollage = [];
 
             return {
                 campaign: {

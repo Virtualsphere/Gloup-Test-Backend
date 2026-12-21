@@ -1,3 +1,5 @@
+import redisClient from "../../core/database/redisClient.js";
+import { reviewerCode, verifyReviewer } from "../../core/utils/reviewerAuth.js";
 import require from "requirejs";
 import { getCachedAuthUser } from "../../core/utils/userCache.js";
 import * as Error from "../../core/errors/ErrorConstant.js";
@@ -36,7 +38,6 @@ const getDemoAuthConfig = () => {
 const isDemoPhone = (rawPhone) => {
   const clean = normalizePhone10(rawPhone);
   if (!clean) return false;
-  if (clean === "9876543210" || clean === "9876543211") return true;
   const demo = getDemoAuthConfig();
   return demo.enabled && demo.phones.includes(clean);
 };
@@ -46,7 +47,6 @@ export class userauthmiddleware { }
 
 userauthmiddleware.user = {
   otp_login: async ({ body }) => {
-    console.log("🚀 ~ body:", body)
     // const validated = await PayloadCompiler.compile(body, "otpLogin");
     const userFound = await userDbController.auth.checkPhoneExists(body);
 
@@ -67,7 +67,7 @@ userauthmiddleware.user = {
         body.customerId = userFound.id;
         try {
 
-          if (isDemoPhone(body.phone)) {
+          if (reviewerCode(userFound) || isDemoPhone(body.phone)) {
 
             var currentDate = Date.now();
             userFound.expiry = Number(currentDate) + Number(300000);
@@ -251,7 +251,6 @@ userauthmiddleware.user = {
   },
 
   appleLogin: async ({ body }, deviceinfo) => {
-    console.log("🚀 ~ body:", body)
     try {
       const appleUser = await appleAuthentication.appleLogin(body);
       console.log("🚀 ~ appleUser:", appleUser)
@@ -341,7 +340,6 @@ userauthmiddleware.user = {
   },
 
   otp_verify: async ({ body }, device) => {
-    console.log("🚀 ~ body:", body)
     const passwordSecret = process.env.passwordSecret;
     const userFound = await userDbController.auth.checkPhoneExists(body);
     if (userFound != null && userFound != undefined && Object.keys(userFound).length != 0) {
@@ -356,7 +354,11 @@ userauthmiddleware.user = {
         const demoConfig = getDemoAuthConfig();
         const cleanPhone = normalizePhone10(body.phone);
         var verifyMsg;
-        if (demoConfig.enabled && demoConfig.phones.includes(cleanPhone)) {
+        const reviewer = reviewerCode(userFound);
+        if (reviewer) {
+          const valid = await verifyReviewer(redisClient, userFound.id, reviewer, body.otp);
+          verifyMsg = { data: valid ? { type: "success" } : { type: "error", message: "Invalid OTP" } };
+        } else if (demoConfig.enabled && demoConfig.phones.includes(cleanPhone)) {
           const submittedOtp = String(body.otp || "").trim();
           verifyMsg =
             submittedOtp === demoConfig.otp
@@ -479,7 +481,6 @@ userauthmiddleware.user = {
   },
 
   updateprofile: async ({ body, file, user }) => {
-    console.log("🚀 ~ body:", body)
     try {
       const pic = file ? file.path : undefined;
 

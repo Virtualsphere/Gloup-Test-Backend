@@ -33,3 +33,7 @@ terminals
 *.log
 tmp
 temp
+
+# Server-side database exports
+**/*.sql
+**/*.sql.*
