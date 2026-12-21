@@ -8,6 +8,8 @@ import { messagingFunction } from "../../core/utils/msg91.js";
 var CryptoJS = require("crypto-js");
 import dotenv from "dotenv";
 import { adminDbController } from "../../core/database/Controller/AdminDbController.js";
+import { connection } from "../../core/database/connection.js";
+import { debitStoreWallet, InsufficientFundsError } from "../../core/services/walletService.js";
 import { userDbController } from "../../core/database/Controller/userDbController.js";
 import { addbanner, addcategory, deletecategory, getallcategory, getallcoupons, getallsubscription, getBookings, getBookingsDetails, getrefundrequests, updateuser, getBookingsDetailsById, downloadBookingPDF, getallpartner } from "../controller/adminappcontroller.js";
 import { partnerDbController } from "../../core/database/Controller/partnerDbController.js";
@@ -41,7 +43,8 @@ import Razorpay from "razorpay";
 import { uploadToS3, S3upload } from "../../core/utils/s3/s3Upload.js";
 import { deriveStoreTypeFromServiceNames } from "../../core/utils/storeGenderFilter.js";
 import redisClient from "../../core/database/redisClient.js";
-import { bookingPaidAmount } from "../../core/utils/refunds.js";
+import { isWalletPaid } from "../../core/utils/refunds.js";
+import { RefundError, checkRazorpayRefund, refundToWallet, startRazorpayRefund } from "../../core/services/bookingRefundService.js";
 
 dotenv.config();
 
@@ -87,6 +90,99 @@ function bannerFields(body = {}) {
         fields.color = color || null;
     }
     return fields;
+}
+
+const SALON_CLASSIFICATIONS = ["A", "B"];
+const GLOUP_OFFER_STATUSES = ["gloup_offer", "non_gloup_offer"];
+const OWNERSHIP_TYPES = ["owner_operated", "employee_operated", "franchise", "multi_branch"];
+const WEEK_DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+/**
+ * The Edit Salon V2 profile fields of an /editpartner request (multipart, so
+ * every value is a string; "" clears a field). Only keys present in `body`
+ * are returned, so the classic Edit Salon modal, which doesn't send them,
+ * leaves them alone. Working hours / days are display-only (admin form).
+ *
+ * Returns { storeProfile, amenityIds }; amenityIds is undefined unless the
+ * request sent `amenities` (a JSON array of Aminities ids; anything that
+ * isn't an id, such as "other", is ignored).
+ * Throws BadRequest on a value the form can't send.
+ */
+function storeProfileFields(body = {}) {
+    const storeProfile = {};
+    const has = (key) => body[key] !== undefined;
+    const raw = (key) => String(body[key] ?? "").trim();
+    const bad = (label) => { throw Error.BadRequest(`Invalid ${label}`); };
+    const text = (key, max) => raw(key).slice(0, max) || null;
+    const oneOf = (key, allowed, label, value = raw(key)) => {
+        if (!value) return null;
+        return allowed.includes(value) ? value : bad(label);
+    };
+    const bool = (key, label) => {
+        const value = raw(key).toLowerCase();
+        if (!value) return null;
+        if (["true", "1", "yes"].includes(value)) return true;
+        if (["false", "0", "no"].includes(value)) return false;
+        return bad(label);
+    };
+    const count = (key, label) => {
+        const value = raw(key);
+        if (!value) return null;
+        return /^\d{1,6}$/.test(value) ? Number(value) : bad(label);
+    };
+    const time = (key, label) => {
+        const value = raw(key);
+        if (!value) return null;
+        return /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(value) ? value.slice(0, 5) : bad(label);
+    };
+    const list = (key, label) => {
+        const value = raw(key);
+        if (!value) return [];
+        try {
+            const parsed = JSON.parse(value);
+            return Array.isArray(parsed) ? parsed : bad(label);
+        } catch {
+            return bad(label);
+        }
+    };
+
+    if (has("owner_name")) storeProfile.owner_name = text("owner_name", 120);
+    if (has("salon_classification")) {
+        storeProfile.salon_classification = oneOf(
+            "salon_classification", SALON_CLASSIFICATIONS, "salon classification", raw("salon_classification").toUpperCase()
+        );
+    }
+    if (has("gloup_offer_status")) storeProfile.gloup_offer_status = oneOf("gloup_offer_status", GLOUP_OFFER_STATUSES, "GloUp offer status");
+    if (has("ownership_type")) storeProfile.ownership_type = oneOf("ownership_type", OWNERSHIP_TYPES, "ownership type");
+    if (has("uses_computer")) storeProfile.uses_computer = bool("uses_computer", "uses computer value");
+    if (has("uses_billing_software")) storeProfile.uses_billing_software = bool("uses_billing_software", "uses billing software value");
+    if (has("billing_software_name")) storeProfile.billing_software_name = text("billing_software_name", 100);
+    if (has("opening_date")) {
+        const value = raw("opening_date");
+        if (value && (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(new Date(`${value}T00:00:00Z`).getTime()))) {
+            bad("opening date");
+        }
+        storeProfile.opening_date = value || null;
+    }
+    if (has("chair_count")) storeProfile.chair_count = count("chair_count", "chair count");
+    if (has("employee_count")) storeProfile.employee_count = count("employee_count", "employee count");
+    if (has("opening_time")) storeProfile.opening_time = time("opening_time", "opening time");
+    if (has("closing_time")) storeProfile.closing_time = time("closing_time", "closing time");
+    if (storeProfile.opening_time && storeProfile.closing_time && storeProfile.closing_time <= storeProfile.opening_time) {
+        throw Error.BadRequest("The closing time must be after the opening time");
+    }
+    if (has("working_days")) {
+        const days = list("working_days", "working days").map((d) => String(d).slice(0, 3).toLowerCase());
+        storeProfile.working_days = WEEK_DAYS.filter((d) => days.includes(d));
+    }
+    if (has("amenities_other")) storeProfile.amenities_other = text("amenities_other", 255);
+    if (has("notes")) storeProfile.notes = text("notes", 5000);
+
+    const amenityIds = has("amenities")
+        ? [...new Set(list("amenities", "amenities").map(Number).filter((n) => Number.isInteger(n) && n > 0))]
+        : undefined;
+
+    return { storeProfile, amenityIds };
 }
 
 const razorpay = new Razorpay({
@@ -182,9 +278,9 @@ Adminappmiddleware.app = {
         try {
             const year = new Date().getFullYear();
 
-            // Client's "go live" cutoff — revenue/sales-count/partner-count/
-            // etc. only count activity on/after this date (null = all-time).
-            // NOT applied to gettotalusers/getfirstbookingusers/
+            // Client's "go live" cutoff — revenue/sales-count/bookings/etc.
+            // only count activity on/after this date (null = all-time).
+            // NOT applied to gettotalusers/gettotalpartner/getfirstbookingusers/
             // getCustomerFunnel, which reflect lifetime
             // user status and have no signup date to filter on.
             const dashboardSettings = await adminDbController.app.getDashboardSettings();
@@ -192,7 +288,7 @@ Adminappmiddleware.app = {
 
             const gettotalusers = await adminDbController.app.gettotalusers(body);
             const getfirstbookingusers = await adminDbController.app.getfirstbookingusers(body);
-            const gettotalpartner = await adminDbController.app.gettotalpartner({ ...body, dataStartDate });
+            const gettotalpartner = await adminDbController.app.gettotalpartner();
 
             const gettotalsales = await adminDbController.app.getotalsales({ ...body, dataStartDate });
 
@@ -1221,31 +1317,25 @@ Adminappmiddleware.app = {
 
 
             const getappoinment = await adminDbController.app.getappointmentbyid(getrequest.appointment_id);
-
-            const getuser = await adminDbController.app.getuserdetails(getappoinment.user_id);
+            if (!getappoinment) {
+                throw Error.NotFound("Booking");
+            }
 
             if (body.status === "approved") {
-                const deleterequest = await adminDbController.app.updaterefundrequest(body);
-
-
-                const paidAmount = bookingPaidAmount(getappoinment);
-
-                if (getappoinment.is_wallet === true) {
-                    const addwallet = await adminDbController.app.addwallet(getappoinment.user_id, paidAmount);
-
-                    await sendBookingRefundWhatsApp(getappoinment.id, paidAmount);
-
-                    return "Refunded amount to your wallet successfully";
+                // One refund path for the whole panel: the request is closed by the refund itself.
+                if (isWalletPaid(getappoinment)) {
+                    // Paid from the Gloup wallet: credited back, marked refunded, customer messaged.
+                    return await Adminappmiddleware.app.walletRefundBooking({
+                        body: { id: getappoinment.id },
+                        user,
+                    });
                 }
-                const response = await razorpay.payments.refund(getappoinment.payment_id, {
-                    speed: 'optimum',
-                    notes: { reason: 'refund on order' }
-                })
-                //console.log("🚀 ~ updaterefundrequests:async ~ response:", response)
-
-                await sendBookingRefundWhatsApp(getappoinment.id, paidAmount);
-
-                return "Refunded amount successfully";
+                // Paid through Razorpay: an instant refund, as approving did before, but now
+                // recorded on the booking and confirmed by Razorpay's webhook.
+                return await Adminappmiddleware.app.razorpayRefundBooking({
+                    body: { id: getappoinment.id, speed: "instant" },
+                    user,
+                });
             } else {
 
                 // updaterequest() sets cancel_notify_at 10 minutes out; the
@@ -1260,6 +1350,10 @@ Adminappmiddleware.app = {
 
         } catch (error) {
             //console.log("🚀 ~ updaterefundrequests:async ~ error:", error)
+            // keep the refund's own message (e.g. Razorpay's reason for refusing it)
+            if (error && error.type && error.code) {
+                throw error;
+            }
             throw Error.SomethingWentWrong("Failed to update refund request");
         }
     },
@@ -2236,6 +2330,9 @@ Adminappmiddleware.app = {
                 if (derived) store_type = derived;
             }
 
+            // Edit Salon V2 profile fields + amenity links (only what was sent).
+            const { storeProfile, amenityIds } = storeProfileFields(body);
+
             const updatepartner = await adminDbController.app.editpartner({
                 ...body,
                 logo,
@@ -2243,8 +2340,10 @@ Adminappmiddleware.app = {
                 languages,
                 isPremium,
                 store_type,
+                storeProfile,
+                amenityIds,
             }, images, docs);
-            
+
             if (!updatepartner) {
                 throw Error.NotFound("No Partner Found");
             }
@@ -2254,6 +2353,7 @@ Adminappmiddleware.app = {
             return "Partner Updated Successfully";
         } catch (error) {
             console.log("🚀 ~ updatepartner:async ~ error:", error);
+            if (error?.code === "bad-request") throw error;
             throw Error.SomethingWentWrong("Failed to update partner");
         }
     },
@@ -2646,6 +2746,22 @@ await Promise.all(
 
             getstordetails.is_premium = Boolean(getstordetails.is_premium);
 
+            // Edit Salon V2: yes / no fields as booleans, working days as an
+            // array, and the salon's amenities as Aminities ids (StoreAminities).
+            for (const key of ["uses_computer", "uses_billing_software"]) {
+                if (getstordetails[key] !== null && getstordetails[key] !== undefined) {
+                    getstordetails[key] = Boolean(Number(getstordetails[key]));
+                }
+            }
+            if (typeof getstordetails.working_days === "string") {
+                try {
+                    getstordetails.working_days = JSON.parse(getstordetails.working_days);
+                } catch {
+                    getstordetails.working_days = [];
+                }
+            }
+            getstordetails.amenities = await adminDbController.app.getstoreamenityids(body.id);
+
             const getprofessionals = await adminDbController.app.getproffesionalbyid(body.id);
 
             const getlanguages = await adminDbController.app.getlanguages(body.id);
@@ -2730,27 +2846,30 @@ await Promise.all(
         }
     },
     addpayouts: async ({ body, user }) => {
+        // Guarded debit + ledger row in ONE transaction. Before, the new balance
+        // was written first and only then checked, so an oversized payout left a
+        // negative wallet behind (and two payouts could both pass the check).
+        const transaction = await connection.transaction();
         try {
-            const get_wallet = await adminDbController.app.getwallet(body.store_id);
+            const { before, after } = await debitStoreWallet({
+                storeId: body.store_id,
+                amount: body.amount,
+                transaction,
+            });
 
-            let remainig_balance = get_wallet.wallet_remaining - body.amount;
-
-            const update_wallet = await adminDbController.app.updatewallet(body, remainig_balance);
-            if (remainig_balance < 0) {
-                throw Error.NotFound("Amount exceeds wallet balance");
-            }
-
-            const adddata = await adminDbController.app.addpayouts(body, remainig_balance, get_wallet.wallet_remaining);
+            const adddata = await adminDbController.app.addpayouts(body, after, before, transaction);
             if (!adddata) {
                 throw Error.NotFound("Failed to add payouts");
             }
 
-
-
-
+            await transaction.commit();
             return "Payouts added successfully";
 
         } catch (error) {
+            await transaction.rollback();
+            if (error instanceof InsufficientFundsError) {
+                throw Error.BadRequest("Amount exceeds wallet balance");
+            }
             throw Error.SomethingWentWrong("Failed to add payouts");
         }
 
@@ -3027,7 +3146,8 @@ await Promise.all(
 
             const updateStatus = await adminDbController.app.updateRefundBookingStatus({ body, user });
             if (updateStatus) {
-                if (getappoinment) {
+                // Skip it if a Razorpay refund that failed already sent "refund initiated".
+                if (getappoinment && !getappoinment.refund_notice) {
                     await sendBookingRefundWhatsApp(getappoinment.id, updateStatus.refund_amount);
                 }
                 return updateStatus.refund_method === "wallet"
@@ -3043,6 +3163,57 @@ await Promise.all(
                 throw error;
             }
             throw Error.SomethingWentWrong("Failed to update booking refund status");
+        }
+    },
+    // Refund to the customer's Gloup wallet (credited at once); see bookingRefundService.js.
+    walletRefundBooking: async ({ body, user }) => {
+        try {
+            const { amount, walletBalance } = await refundToWallet({ bookingId: body?.id, adminId: user?.id || null });
+            return `₹${amount} added to the customer's wallet (balance ₹${walletBalance})`;
+        } catch (error) {
+            if (error instanceof RefundError) throw Error.BadRequest(error.message);
+            console.error("walletRefundBooking error:", error);
+            if (error && error.type && error.code) throw error;
+            throw Error.SomethingWentWrong("Failed to refund to the wallet");
+        }
+    },
+    // Ask Razorpay about a refund that is still "Refunding"; see bookingRefundService.js.
+    checkRefundStatus: async ({ body }) => {
+        try {
+            const { status, reason } = await checkRazorpayRefund({ bookingId: body?.id });
+            const message = {
+                processed: "Razorpay confirmed the refund - the booking is now Refunded",
+                pending: "Razorpay is still processing this refund",
+                failed: "Razorpay couldn't complete this refund - you can refund the booking again",
+                not_started: `${reason} - you can refund the booking again`,
+            }[status];
+            return { status, message };
+        } catch (error) {
+            if (error instanceof RefundError) throw Error.BadRequest(error.message);
+            console.error("checkRefundStatus error:", error);
+            if (error && error.type && error.code) throw error;
+            throw Error.SomethingWentWrong("Failed to check the refund");
+        }
+    },
+    // Instant or normal (5-7 days) refund through Razorpay; see bookingRefundService.js.
+    razorpayRefundBooking: async ({ body, user }) => {
+        const speed = String(body?.speed || "").toLowerCase();
+        try {
+            const result = await startRazorpayRefund({ bookingId: body?.id, speed, adminId: user?.id || null });
+            const amount = `₹${result.amount}`;
+            if (result.status === "processed") {
+                return result.speed === "instant"
+                    ? `${amount} refunded instantly to the customer`
+                    : `${amount} refund sent to the bank - the customer gets it in 5-7 business days`;
+            }
+            return speed === "instant"
+                ? `Instant refund of ${amount} started - waiting for Razorpay to confirm it`
+                : `Refund of ${amount} started - the customer gets it in 5-7 business days`;
+        } catch (error) {
+            if (error instanceof RefundError) throw Error.BadRequest(error.message);
+            console.error("razorpayRefundBooking error:", error);
+            if (error && error.type && error.code) throw error;
+            throw Error.SomethingWentWrong("Failed to start the refund");
         }
     },
     createDefaultTimeSlot: async ({ body, user }) => {
@@ -3085,6 +3256,14 @@ await Promise.all(
         } catch (error) {
             console.log("🚀 ~ getBlockedSlots:async ~ error:", error)
                 throw Error.SomethingWentWrong("Failed to fetch blocked slots")
+        }
+    },
+    getamenitylist: async () => {
+        try {
+            return (await adminDbController.app.getamenitylist()) || [];
+        } catch (error) {
+            console.log("🚀 ~ getamenitylist:async ~ error:", error)
+            throw Error.SomethingWentWrong("Failed to fetch amenities")
         }
     },
     getlanguage: async ({ body, user }) => {

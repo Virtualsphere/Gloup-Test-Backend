@@ -1,6 +1,6 @@
 import { Router } from "express";
 import require from "requirejs";
-import { appleLoginPartner, deleteaccount, emaillogin, getdeviceId, googleloginpartner, logout, otp_login, otp_verify, verifyemail } from "../controller/partnerauthcontroller.js";
+import { appleLoginPartner, deleteaccount, emaillogin, get_session, getdeviceId, googleloginpartner, logout, otp_login, otp_verify, retry_otp, verifyemail } from "../controller/partnerauthcontroller.js";
 import { partnerauthenticate } from "../controller/partnerauthcontroller.js";
 // import { googlelogin } from "../../User/controller/userauthcontroller.js";
 const rateLimit = require("express-rate-limit");
@@ -22,7 +22,9 @@ const apiLimiter = rateLimit({
 export const authroutes = Router()
 
 authroutes.post("/sendOTP", apiLimiter, otp_login);
+authroutes.post("/retryOTP", apiLimiter, retry_otp);
 authroutes.post("/verifyOTP", apiLimiter, otp_verify);
+authroutes.get("/session", partnerauthenticate, get_session);
 authroutes.post("/emailogin", apiLimiter, emaillogin);
 authroutes.get("/verifyemail", verifyemail);
 authroutes.post("/logout", logout);

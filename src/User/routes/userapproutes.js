@@ -3,7 +3,8 @@ import require from "requirejs";
 const rateLimit = require("express-rate-limit");
 import { UserAuthenticate, WebAuthenticate, OptionalUserAuthenticate } from "../controller/userauthcontroller.js";
 import { upload, profileimage } from "../../core/utils/imageResizer.js";
-import { addfavourites, addreview, addtocart, getAllSalons, toggleFavourite, getFavourites, getTopSalons, getMapMarkersClustered, addwallet, create_order_wallet, createorder, deletefavourites, deletereview, deleteuser, getactiveactivecoupons, getallappoinments, getallcategory, getallreview, getallstores, getbanner, getfavourites, getinvitecode, getnearbystores, getnotification, getprofile, getslotsbydate, getstorebycategory, getstorebyid, getstorebysearch, getstorebyservices, gettransactions, getwalletamount, initiaterefund, paymentsucssess, topsaloons, updatebooking, updaterating, validatecoupon, verifyinvitecode, createInternalOrder, createRazorpayOrder, getnearbystoresv2, getBannerV2, fetchAllCategoryV2, getstoredetailsv2, getactivecouponv2, addGuestDetails, getGuestDetails, getSlotStatusV2, getStoreHolidaysV2, getReviewsV2, updateReviewV2, deleteReviewV2, getProfileV2, updateProfileV2, deleteUserV2, updateGuestDetails, createOrderV2, createRazorpayOrderV2, paymentsuccessV2, cancelPendingOrderV2, getTopCategoryServicesBySex, getStoresByServiceCategory, userHeartbeat, saveLocationV2, getPendingReviewsV2, saveAppEventsV2, saveAttributionV2, saveFeedbackV2 } from "../controller/userappcontroller.js";
+import { addfavourites, addreview, addtocart, getAllSalons, toggleFavourite, getFavourites, getTopSalons, getMapMarkersClustered, addwallet, create_order_wallet, createorder, deletefavourites, deletereview, deleteuser, getactiveactivecoupons, getallappoinments, getallcategory, getallreview, getallstores, getbanner, getfavourites, getinvitecode, getnearbystores, getnotification, getNotificationsV2, getprofile, getslotsbydate, getstorebycategory, getstorebyid, getstorebysearch, getstorebyservices, gettransactions, getwalletamount, initiaterefund, paymentsucssess, topsaloons, updatebooking, updaterating, validatecoupon, verifyinvitecode, createInternalOrder, createRazorpayOrder, getnearbystoresv2, getBannerV2, getBannerOffersV2, fetchAllCategoryV2, getstoredetailsv2, getactivecouponv2, getWelcomeOfferV2, addGuestDetails, getGuestDetails, getSlotStatusV2, getStoreHolidaysV2, getStoreSlotSummaryV2, getReviewsV2, updateReviewV2, deleteReviewV2, getProfileV2, updateProfileV2, deleteUserV2, updateGuestDetails, createOrderV2, createRazorpayOrderV2, paymentsuccessV2, cancelPendingOrderV2, getTopCategoryServicesBySex, getStoresByServiceCategory, searchServices, userHeartbeat, saveLocationV2, getNearbyLocalitiesV2, getPendingReviewsV2, saveAppEventsV2, saveAttributionV2, saveFeedbackV2 } from "../controller/userappcontroller.js";
+import { publicFeatures } from "../../core/utils/featureFlags.js";
 import { trackScreen } from "../../core/utils/appUsageTracker.js";
 import { appRoutes } from "../../Partner/routes/partnerapproutes.js";
 import { User } from "../../core/database/models/User.js";
@@ -98,6 +99,7 @@ approutes.post("/getbanner", trackScreen("home"), getbanner);
 
 // version 2 
 approutes.get('/v2/getbanner', trackScreen("home"), getBannerV2);
+approutes.post('/v2/banner/offers', OptionalUserAuthenticate, trackScreen("banner_offers"), getBannerOffersV2);
 // store nearby, top store, all stores, store details
 approutes.post("/v2/store/nearby", OptionalUserAuthenticate, trackScreen("home"), getnearbystoresv2);
 approutes.get("/v2/get-all-stores", OptionalUserAuthenticate, trackScreen(searchOrList), getAllSalons);
@@ -106,15 +108,23 @@ approutes.post("/v2/salons/map-markers-clustered", OptionalUserAuthenticate, tra
 approutes.post("/v2/store/details", OptionalUserAuthenticate, trackScreen("salon_details"), getstoredetailsv2);
 approutes.post("/v2/services/top-categories", trackScreen("home"), getTopCategoryServicesBySex);
 approutes.post("/v2/stores/by-category", trackScreen("salon_list"), getStoresByServiceCategory);
+approutes.get("/v2/services/search", OptionalUserAuthenticate, trackScreen("search"), searchServices);
 // Favourites
 approutes.post("/v2/favourites", UserAuthenticate, toggleFavourite);
 approutes.get("/v2/favourites", UserAuthenticate, trackScreen("favourites"), getFavourites);
 // all category , active coupons
 approutes.get("/v2/getallcategory", trackScreen("home"), fetchAllCategoryV2);
 approutes.get("/v2/get/activecoupons", UserAuthenticate, trackScreen("offers"), getactivecouponv2);
+approutes.get("/v2/home/welcome-offer", UserAuthenticate, trackScreen("home"), getWelcomeOfferV2);
 // get slot satus
 approutes.get("/v2/getslotstatus", trackScreen("slots"), getSlotStatusV2);
 approutes.get("/v2/store/holidays", getStoreHolidaysV2);
+approutes.get("/v2/store/slot-summary", getStoreSlotSummaryV2);
+// Release switches for the user app (public, no auth: read before login).
+approutes.get("/v2/config", (req, res) => {
+  res.set("Cache-Control", "public, max-age=60");
+  res.json({ success: true, data: { features: publicFeatures() } });
+});
 // Reviews 
 approutes.get("/v2/reviews", UserAuthenticate, trackScreen("reviews"), getReviewsV2);
 approutes.get("/v2/pending-reviews", UserAuthenticate, getPendingReviewsV2);
@@ -129,6 +139,7 @@ approutes.get('/v2/guest', UserAuthenticate,)
 
 // Profile
 approutes.get("/v2/profile", UserAuthenticate, trackScreen("profile"), getProfileV2);
+approutes.get("/v2/notifications", UserAuthenticate, trackScreen("notifications"), getNotificationsV2);
 approutes.patch("/v2/profile", UserAuthenticate, upload.single("profilePic"), profileimage, updateProfileV2);
 approutes.delete("/v2/profile", UserAuthenticate, deleteUserV2);
 approutes.post("/v2/createorder", UserAuthenticate, trackScreen("checkout"), createOrderV2);
@@ -144,6 +155,7 @@ approutes.post("/v2/heartbeat", UserAuthenticate, userHeartbeat);
 // Location — live GPS or a manually picked place; bookings snapshot it.
 // Body: { lat, lng, source: "live" | "manual" }
 approutes.post("/v2/location", UserAuthenticate, saveLocationV2);
+approutes.post("/v2/location/nearby-localities", OptionalUserAuthenticate, trackScreen("location"), getNearbyLocalitiesV2);
 
 // App analytics (Flutter). Headers X-App-Version / X-Platform are read too.
 // Body: { events: [{ type, screen, element, x, y, at, ... }] } - up to 200 per batch

@@ -11,15 +11,28 @@ var CryptoJS = require("crypto-js");
 import dotenv from "dotenv";
 import { addfavourites, deletereview, getwalletamount, initiaterefund, topsaloons } from "../controller/userappcontroller.js";
 import { connection } from "../../core/database/connection.js";
+import { Sequelize } from "sequelize";
 import { sendBookingConfirmedNotifications } from "../../core/utils/bookingNotifications.js";
+import { creditUserWallet, debitUserWallet, debitUpToUserWallet, InsufficientFundsError } from "../../core/services/walletService.js";
+import { creditVerifiedTopUp, registerTopUpOrder, TopUpError } from "../../core/services/walletTopupService.js";
+import { verifyPayment } from "../../core/services/razorpayVerify.js";
+import { finalizeBookingPayment } from "../../core/services/bookingPaymentService.js";
+import { deriveBillLines } from "../../core/services/billLines.js";
+import { withBookingReservation, SlotFullError, SlotNotFoundError, CouponLimitError } from "../../core/services/bookingGuards.js";
 import axios from "axios";
-import { formatNearbyStores, formatSalonList, formatTopSalons, formatSalonResponse, formatCouponResponse, formatReviewListV2 } from "../../core/services/ResponseFormatter.js";
+import { formatNearbyStores, formatSalonList, formatTopSalons, formatSalonResponse, formatCouponResponse, formatWelcomeOffer, formatReviewListV2 } from "../../core/services/ResponseFormatter.js";
 import { broadcastNewBooking } from "../../core/utils/sseManager.js";
 import { sendBookingConfirmedWhatsApp } from "../../core/utils/whatsappNotification.js";
 import { resolveDiscountedAmount, getActiveCategoryDiscountsMap } from "../../core/utils/servicePricing.js";
 import {
+    isCouponValidForContext,
+    deduplicateCategoriesByName,
+    applyServicePricing,
+} from "../../core/utils/sqlAndCouponHelpers.js";
+import {
     recordAppEvents,
     recordAppHeartbeat,
+    claimUserSessionTouch,
     recordAttribution,
     recordFeedback,
     recordUserEvent,
@@ -28,7 +41,16 @@ import { parseLocation, recordUserLocation } from "../../core/utils/userLocation
 import { buildAppointmentDateTime } from "../../core/schema/formats.js";
 import { isPaidBooking } from "../../core/utils/refunds.js";
 import { BANNER_ORDER, liveBannerWhere } from "../../core/utils/banners.js";
+import { normalizeWeekday, weekdayName } from "../../core/utils/storeHolidays.js";
+import { refundToWallet } from "../../core/services/bookingRefundService.js";
 
+
+
+// "service_ids" arrives as an array (body) or "1,2,3" (query string).
+const parseServiceIds = (raw) =>
+    (Array.isArray(raw) ? raw : String(raw ?? "").split(","))
+        .map((v) => Number(v))
+        .filter((n) => Number.isFinite(n) && n > 0);
 
 const admin = require('firebase-admin');
 
@@ -475,10 +497,7 @@ userappmiddleware.user = {
                 }
                 const add_amount = 10;
 
-                const update_wallet = await userDbController.app.addwallet_1(add_amount, founduser.id);
-                if (!update_wallet) {
-                    throw Error.SomethingWentWrong("could not update wallet")
-                }
+                await creditUserWallet({ userId: founduser.id, amount: add_amount });
 
 
                 const description = `${founduser.firstname} Joined`;
@@ -510,15 +529,15 @@ userappmiddleware.user = {
             }
 
             // booking_date is date-only (05:30 IST); the appointment time is
-            // the slot's start, so measure the 10 hours from day + Slots.from.
+            // the slot's start, so measure the 2 hours from day + Slots.from.
             const slot = get_ordrer.slot_id
                 ? await userDbController.Models.Slots.findOne({ where: { id: get_ordrer.slot_id }, raw: true })
                 : null;
             const appointmentAt = new Date(buildAppointmentDateTime(get_ordrer.booking_date, slot?.from));
 
-            // Paid and cancelled more than 10 hours before the appointment →
-            // refund. An unpaid booking has nothing to refund.
-            if (isPaidBooking(get_ordrer) && appointmentAt - new Date() > 10 * 60 * 60 * 1000) {
+            // Paid and cancelled more than 2 hours before the appointment →
+            // refund. An unpaid or within-2-hours cancellation cancels without refund.
+            if (isPaidBooking(get_ordrer) && appointmentAt - new Date() > 2 * 60 * 60 * 1000) {
 
                 const cancel_ortder = await userDbController.app.cancelorder(body, user.id);
                 if (!cancel_ortder) {
@@ -528,6 +547,18 @@ userappmiddleware.user = {
                 const refund = await userDbController.app.initiaterefund(get_ordrer, body, user.id);
                 if (!refund) {
                     throw Error.SomethingWentWrong();
+                }
+
+                // A wallet refund is instant (Help & support says so): credit it now
+                // instead of waiting for an admin. If it fails, the request stays
+                // open for the admin panel, as before.
+                if (refund.is_wallet) {
+                    try {
+                        await refundToWallet({ bookingId: get_ordrer.id });
+                        return "Your booking is cancelled and the refund is in your GloUp wallet.";
+                    } catch (walletError) {
+                        console.error(`[Refund] instant wallet refund failed for booking ${get_ordrer.id}:`, walletError?.message || walletError);
+                    }
                 }
 
                 return "Your order has been cancelled and a refund will be processed within 3 to 5 business days.";
@@ -560,16 +591,48 @@ userappmiddleware.user = {
             //     throw Error.SomethingWentWrong("You cannot update booking within 8 hours of the appointment")
             // }
 
-            const response = await userDbController.app.updatebookingdate(body, user.id);
+            if (getbooking.status === "cancelled" || getbooking.status === "completed") {
+                throw Error.SomethingWentWrong("Cannot reschedule a cancelled or completed booking");
+            }
 
+            // Rescheduling closes 2 hours before the appointment, and the new
+            // slot must not already be in the past.
+            const [currentSlot, newSlot] = await Promise.all([
+                getbooking.slot_id
+                    ? userDbController.Models.Slots.findOne({ where: { id: getbooking.slot_id }, raw: true })
+                    : null,
+                body.slot_id
+                    ? userDbController.Models.Slots.findOne({ where: { id: body.slot_id }, raw: true })
+                    : null,
+            ]);
+            const currentAt = new Date(buildAppointmentDateTime(getbooking.booking_date, currentSlot?.from));
+            if (currentSlot && !Number.isNaN(currentAt.getTime()) && currentAt - new Date() < 2 * 60 * 60 * 1000) {
+                throw Error.BadRequest("Bookings can only be rescheduled up to 2 hours before the appointment");
+            }
+            const newAt = new Date(buildAppointmentDateTime(body.booking_date, newSlot?.from));
+            if (newSlot && !Number.isNaN(newAt.getTime()) && newAt <= new Date()) {
+                throw Error.BadRequest("Please pick a time slot that has not already passed");
+            }
+
+            const response = await userDbController.app.updatebookingdate(body, user.id);
 
             if (!response) {
                 throw Error.SomethingWentWrong("could not update booking")
             }
 
-            return "Booking Updated Successfully"
+            return {
+                message: "Booking Updated Successfully",
+                id: getbooking.id,
+                booking_date: body.booking_date,
+                slot_id: body.slot_id,
+                booking_code: `GLU-${getbooking.id}`,
+                service_pin: String(
+                    ((Number(getbooking.id) * 7919 + Number(getbooking.store_id || 1) * 104729) % 9000) + 1000
+                ),
+            };
         } catch (error) {
             ////console.log("🚀 ~ updatebooking: ~ error:", error)
+            if (error?.type === "ClientException" || error?.name === "ClientException") throw error;
             throw Error.SomethingWentWrong("could not update booking")
         }
     },
@@ -577,50 +640,91 @@ userappmiddleware.user = {
         try {
             const transactions = await userDbController.app.gettransactions(body, user.id);
 
-            if (!transactions || transactions.length == 0) {
-                throw Error.SomethingWentWrong("No Transactions Found")
+            if (!transactions || transactions.length === 0) {
+                return [];
             }
 
-            transactions.forEach((item) => {
-                item.date = new Date(item.date).toLocaleString("en-US", {
-                    timeZone: "Asia/Kolkata",
-                    year: "numeric",
-                    month: "2-digit",
-                    day: "2-digit",
-                    hour: "2-digit",
-                    minute: "2-digit",
-                    second: "2-digit",
-                    hour12: false,
-                });
-            });
+            const items = transactions.map((raw) => (raw.get ? raw.get({ plain: true }) : { ...raw }));
 
-            return transactions
+            // Older rows say "Paid via GloUp Wallet for booking GLU-5621" or
+            // "Refund for booking #5620"; show them as "Paid · Salon · GLU-5621"
+            // like new ones (Figma 31).
+            const legacy = /^(Paid via GloUp Wallet for booking GLU-|Refund for booking #)(\d+)$/;
+            const bookingIds = [...new Set(items
+                .map((it) => String(it.description || "").trim().match(legacy)?.[2])
+                .filter(Boolean)
+                .map(Number))];
+            const storeNames = new Map();
+            if (bookingIds.length > 0) {
+                const rows = await connection.query(
+                    "SELECT a.id, s.name FROM appointments a JOIN Store s ON s.id = a.store_id WHERE a.id IN (:ids)",
+                    { replacements: { ids: bookingIds }, type: Sequelize.QueryTypes.SELECT }
+                ).catch(() => []);
+                for (const r of rows) storeNames.set(Number(r.id), String(r.name || "").trim());
+            }
+
+            return items.map((item) => {
+                const match = String(item.description || "").trim().match(legacy);
+                if (match) {
+                    const id = Number(match[2]);
+                    const kind = match[1].startsWith("Paid") ? "Paid" : "Refund";
+                    item.description = [kind, storeNames.get(id), `GLU-${id}`].filter(Boolean).join(" · ");
+                }
+                const rawDate = item.date;
+                return {
+                    ...item,
+                    transaction_amount: Number(item.transaction_amount ?? 0),
+                    raw_date: rawDate,
+                    date: rawDate
+                        ? new Date(rawDate).toLocaleString("en-US", {
+                            timeZone: "Asia/Kolkata",
+                            year: "numeric",
+                            month: "2-digit",
+                            day: "2-digit",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                            second: "2-digit",
+                            hour12: false,
+                        })
+                        : null,
+                };
+            });
         } catch (error) {
             throw Error.SomethingWentWrong("could not get transactions")
         }
     },
     getnotification: async ({ body, user }) => {
-        console.log("🚀 ~ user:", user)
         try {
-            if (user !== null) {
-                const getnotification = await userDbController.app.getnotification(user.id);
-                //console.log("🚀 ~ getnotification: ~ getnotification:", getnotification)
-
-
-                if (getnotification === undefined || getnotification.lenght > 0, getnotification === null) {
-                    return []
-                }
-
-                getnotification.forEach((item) => {
-                    item.image = JSON.parse(item?.image)
-                })
-
-                return getnotification
-            } else {
-                return []
+            if (!user || !user.id) {
+                return [];
             }
+            const notifications = await userDbController.app.getnotification(user.id);
+            if (!Array.isArray(notifications) || notifications.length === 0) {
+                return [];
+            }
+
+            return notifications.map((raw) => {
+                const item = raw.get ? raw.get({ plain: true }) : { ...raw };
+                if (typeof item.image === "string") {
+                    try {
+                        item.image = JSON.parse(item.image);
+                    } catch {
+                        // Keep string path if already plain text
+                    }
+                }
+                const text = `${item.title || ""} ${item.description || ""}`.toLowerCase();
+                let category = "booking";
+                if (text.includes("off") || text.includes("offer") || text.includes("coupon") || text.includes("discount")) {
+                    category = "offer";
+                } else if (text.includes("wallet") || text.includes("refund") || text.includes("cashback")) {
+                    category = "wallet";
+                }
+                return {
+                    ...item,
+                    category,
+                };
+            });
         } catch (error) {
-            //console.log("🚀 ~ getnotification: ~ error:", error)
             throw Error.SomethingWentWrong("could not get notification")
         }
     },
@@ -978,18 +1082,24 @@ userappmiddleware.user = {
             const rawSlots = await userDbController.app.getSlotStatusData(store_id, date);
 
             const slots = rawSlots.map(slot => {
+                const bookedCount = parseInt(slot.appointment_count) || 0;
+                const remaining = Math.max(0, quantity - bookedCount);
                 let status = 'available';
 
                 if (slot.is_blocked === 1) {
                     status = 'blocked';
-                } else if (parseInt(slot.appointment_count) >= quantity) {
+                } else if (bookedCount >= quantity) {
                     status = 'booked';
                 }
 
                 return {
-                    id : slot.id,
+                    id: slot.id,
                     time: slot.from,
-                    status: status
+                    to: slot.to,
+                    status: status,
+                    capacity: quantity,
+                    remaining: status === 'available' ? remaining : 0,
+                    filling_fast: status === 'available' && quantity > 1 && remaining === 1,
                 };
             });
 
@@ -1001,6 +1111,26 @@ userappmiddleware.user = {
         } catch (error) {
             console.error("Error in getSlotStatusV2 middleware:", error);
             throw Error.SomethingWentWrong();
+        }
+    },
+
+    getStoreSlotSummaryV2: async (store_id, from, days) => {
+        try {
+            let quantity = 1;
+            const getactive = await userDbController.app.getactivechairsubs({ store_id });
+            if (getactive && getactive.quantity) {
+                quantity = parseInt(getactive.quantity, 10) || 1;
+            }
+            return await userDbController.app.getStoreSlotSummary({
+                store_id,
+                from,
+                days,
+                quantity,
+            });
+        } catch (error) {
+            if (error.status) throw error;
+            console.error("Error in getStoreSlotSummaryV2 middleware:", error);
+            throw Error.SomethingWentWrong("Failed to fetch slot summary");
         }
     },
 
@@ -1140,13 +1270,14 @@ userappmiddleware.user = {
                         }
                     }
 
-                    // Update the user's wallet with the remaining amount
-                    const updatewallet = await userDbController.app.updatewallet(remaining_wallet, user.id);
-
-
-                    const description = "appointment booked"
-                    // Add logs for the transaction
-                    const addlogs = await userDbController.app.addlogs(total, user.id, "debit", description);
+                    // Atomic guarded debit inside the order transaction (the old
+                    // read-modify-write let two requests spend the same balance).
+                    await debitUserWallet({
+                        userId: user.id,
+                        amount: final_total,
+                        description: "appointment booked",
+                        transaction,
+                    });
                     // Commit the transaction to the database
 
                     await transaction.commit();
@@ -1199,8 +1330,8 @@ userappmiddleware.user = {
                             const additems = await userDbController.app.addcomboitems(body, user.id, item.id, item.amount, appointment.id, transaction);
                         }
                     }
-                    // Update the user's wallet with the remaining amount
-                    const updatewallet = await userDbController.app.updatewallet(remaining_wallet, user.id);
+                    // Take what the wallet actually holds, atomically.
+                    await debitUpToUserWallet({ userId: user.id, transaction });
 
                     await transaction.commit();
 
@@ -1255,6 +1386,9 @@ userappmiddleware.user = {
             console.log("🚀 ~ error:", error)
             if (transaction) {
                 await transaction.rollback();
+            }
+            if (error instanceof InsufficientFundsError) {
+                throw badRequest("Insufficient wallet balance");
             }
 
             throw Error.SomethingWentWrong("could not add shippping address")
@@ -1392,6 +1526,7 @@ userappmiddleware.user = {
                 );
             }
 
+            let slotCapacity = 1;
             if (slot_id) {
                 const slotBlocked =
                     await userDbController.app.isSlotBlockedOnDate(
@@ -1412,6 +1547,8 @@ userappmiddleware.user = {
                 if (getactive && getactive.quantity) {
                     quantity = parseInt(getactive.quantity, 10) || 1;
                 }
+                slotCapacity = quantity;
+                // Fast-fail only; the authoritative check runs under a slot lock below.
                 const occupied =
                     await userDbController.app.countOccupyingAppointmentsForSlot(
                         resolvedStoreId,
@@ -1428,14 +1565,22 @@ userappmiddleware.user = {
 
             let finalTotal = calculatedSubTotal;
             let couponDiscountApplied = 0;
+            let couponUsageLimit = 0;
 
             // Handle Discount
             if (is_discounted && discount_id) {
                 const discount = await userDbController.app.getdiscount(discount_id);
                 if (discount) {
+                    couponUsageLimit = Number(discount.usage_limit) || 0;
                     const usageCount = await userDbController.app.getCouponUsageCountv2(discount_id, user.id);
                     if (discount.usage_limit > 0 && usageCount >= discount.usage_limit) {
-                        throw Error.SomethingWentWrong("Coupon usage limit exceeded");
+                        throw Error.BadRequest("Coupon usage limit exceeded");
+                    }
+                    const bookedCategoryIds = await userDbController.app.getServiceCategoryIds(
+                        (services || []).map((s) => s.service_id)
+                    );
+                    if (!isCouponValidForContext(discount, { storeId: resolvedStoreId, serviceCategoryIds: bookedCategoryIds })) {
+                        throw Error.BadRequest("This coupon does not apply to the selected services");
                     }
                     if (discount.discount_type === "percentage") {
                         couponDiscountApplied =
@@ -1457,18 +1602,34 @@ userappmiddleware.user = {
 
             let razorpayOrderId = null;
             let paymentStatus = "pending";
-            let walletDeduction = 0;
+            const requestedWallet =
+                Boolean(is_wallet) || Number(wallet_amount_used) > 0
+                    ? Math.max(0, Number(wallet_amount_used) || 0)
+                    : 0;
+            const userWalletBalance = Math.max(0, Number(profile?.wallet) || 0);
+            const walletDeduction =
+                requestedWallet > 0
+                    ? Math.round(Math.min(userWalletBalance, requestedWallet, totalWithTaxes) * 100) / 100
+                    : 0;
+            if (requestedWallet > 0 && walletDeduction <= 0) {
+                throw Error.BadRequest("Insufficient GloUp Wallet balance");
+            }
+            const razorpayPayable =
+                Math.round(Math.max(0, totalWithTaxes - walletDeduction) * 100) / 100;
+            const isFullWallet = razorpayPayable <= 0;
 
-            // Create Razorpay Order
-            const rzpOrder = await razorpay.orders.create({
-                amount: Math.round(totalWithTaxes * 100),
-                currency: 'INR'
-            });
-            razorpayOrderId = rzpOrder.id;
+            if (isFullWallet) {
+                razorpayOrderId = `wallet_order_${Date.now()}_${user.id}`;
+            } else {
+                // Create Razorpay Order for the remaining payable after wallet deduction
+                const rzpOrder = await razorpay.orders.create({
+                    amount: Math.round(razorpayPayable * 100),
+                    currency: 'INR'
+                });
+                razorpayOrderId = rzpOrder.id;
+            }
 
-            transaction = await connection.transaction();
-
-            // 2. Handle Guest Booking
+            // 2. Handle Guest Booking (before the transaction: keep the slot lock short)
             let actualGuestId = guest_id;
             if (booking_for !== "myself" && !guest_id && guest_name) {
                 const cleanGuestPhone = normalizeIndianMobileNumber(guest_phone);
@@ -1480,70 +1641,147 @@ userappmiddleware.user = {
                 }, user.id);
                 actualGuestId = newGuest.id;
             }
+            const bookingLocation = await userDbController.app.getBookingLocationSnapshot(user.id, resolvedStoreId);
 
-            // 3. Create Appointment
-            const appointmentData = {
-                store_id: resolvedStoreId,
-                user_id: user.id,
-                booking_date: booking_date,
-                amount: totalWithTaxes,
-                slot_id: slot_id, // Assuming it maps to BIGINT or handled by DB
-                is_combo: is_combo,
-                profesional_id: professional_id,
-                razorpay_id: razorpayOrderId,
-                payment_status: paymentStatus,
-                is_wallet: is_wallet,
-                is_discounted: is_discounted,
-                discounted_amount: finalTotal,
-                discount_id: discount_id,
-                gst: 5,
-                platform_fee: platformFeeAmount,
-                status: "booked",
-                booking_for: booking_for || "myself",
-                guest_id: actualGuestId,
-                customer_name: contact.name,
-                customer_phone: contact.phone,
-                customer_email: contact.email,
-                created_at: new Date(),
-                updated_at: new Date()
-            };
+            // Slot capacity and coupon limits are enforced under row locks in the
+            // same transaction that inserts the booking (no check-then-act gap).
+            const appointment = await withBookingReservation(
+                {
+                    userId: user.id,
+                    storeId: resolvedStoreId,
+                    slotId: slot_id || null,
+                    date: booking_date,
+                    capacity: slotCapacity,
+                    couponId: is_discounted && discount_id ? discount_id : null,
+                    usageLimit: couponUsageLimit,
+                },
+                async (txn) => {
+                    // 3. Create Appointment
+                    const appointmentData = {
+                        store_id: resolvedStoreId,
+                        user_id: user.id,
+                        booking_date: booking_date,
+                        amount: totalWithTaxes,
+                        slot_id: slot_id, // Assuming it maps to BIGINT or handled by DB
+                        is_combo: is_combo,
+                        profesional_id: professional_id,
+                        razorpay_id: razorpayOrderId,
+                        payment_status: paymentStatus,
+                        is_wallet: walletDeduction > 0 ? 1 : 0,
+                        wallet_used: walletDeduction,
+                        is_discounted: is_discounted,
+                        // Stored in the legacy shape the admin panel, invoices and the partner
+                        // app read: price after the coupon (ex-GST) and GST as a percentage.
+                        // The user app gets coupon_discount / gst_amount derived from these.
+                        discounted_amount: finalTotal,
+                        discount_id: discount_id,
+                        gst: GST_RATE * 100,
+                        platform_fee: platformFeeAmount,
+                        status: "booked",
+                        booking_for: booking_for || "myself",
+                        guest_id: actualGuestId,
+                        customer_name: contact.name,
+                        customer_phone: contact.phone,
+                        customer_email: contact.email,
+                        created_at: new Date(),
+                        updated_at: new Date()
+                    };
 
-            const appointment = await userDbController.app.createOrderV2(appointmentData, transaction);
+                    const appointment = await userDbController.app.createOrderV2(appointmentData, txn, bookingLocation);
 
-            // 4. Add Items
-            const items = [];
-            resolvedDbServices.forEach(s => {
-                items.push({
-                    appointment_id: appointment.id,
-                    service_id: s.id,
-                    service_amount: (s.discounted_amount > 0 ? s.discounted_amount : s.amount),
-                    list_amount: s.amount,
-                    is_important: !!s.important
-                });
+                    // 4. Add Items
+                    const items = [];
+                    resolvedDbServices.forEach(s => {
+                        items.push({
+                            appointment_id: appointment.id,
+                            service_id: s.id,
+                            service_amount: (s.discounted_amount > 0 ? s.discounted_amount : s.amount),
+                            list_amount: s.amount,
+                            is_important: !!s.important
+                        });
+                    });
+                    dbCombos.forEach(c => {
+                        items.push({
+                            appointment_id: appointment.id,
+                            combo_id: c.id,
+                            service_amount: c.amount,
+                            list_amount: c.amount
+                        });
+                    });
+
+                    if (items.length > 0) {
+                        await userDbController.app.addAppointmentItemsV2(items, txn);
+                    }
+
+                    return appointment;
+                }
+            ).catch((error) => {
+                // Same messages the pre-checks use, so the app sees no difference.
+                if (error instanceof SlotFullError || error instanceof SlotNotFoundError) {
+                    throw Error.BadRequest(error.message);
+                }
+                if (error instanceof CouponLimitError) {
+                    throw Error.BadRequest(error.message);
+                }
+                throw error;
             });
-            dbCombos.forEach(c => {
-                items.push({
-                    appointment_id: appointment.id,
-                    combo_id: c.id,
-                    service_amount: c.amount,
-                    list_amount: c.amount
-                });
-            });
 
-            if (items.length > 0) {
-                await userDbController.app.addAppointmentItemsV2(items, transaction);
+            if (isFullWallet) {
+                const walletPaymentId = `wallet_${Date.now()}_${user.id}`;
+                const fin = await finalizeBookingPayment({
+                    razorpayOrderId,
+                    razorpayPaymentId: walletPaymentId,
+                    userId: user.id,
+                });
+                if (fin.result !== "paid" && fin.result !== "already_paid") {
+                    await userDbController.app.releasePendingAppointment({
+                        appointmentId: appointment.id,
+                        userId: user.id,
+                    }).catch(() => {});
+                    throw Error.BadRequest("Unable to complete GloUp Wallet payment. Please try again.");
+                }
+                const servicePin = String(
+                    ((Number(appointment.id) * 7919 + Number(resolvedStoreId || 1) * 104729) % 9000) + 1000
+                );
+                return {
+                    order_id: appointment.id,
+                    razorpay_order_id: razorpayOrderId,
+                    amount: 0,
+                    paid_by_wallet: true,
+                    wallet_deducted: walletDeduction,
+                    confirmation_data: {
+                        orderId: appointment.id,
+                        bookingCode: `GLU-${appointment.id}`,
+                        servicePin,
+                        paymentId: walletPaymentId,
+                        paidAt: new Date().toISOString(),
+                    },
+                    currency: "INR",
+                    booking_date: booking_date,
+                    status: "booked",
+                    pricing: {
+                        subtotal: calculatedSubTotal,
+                        coupon_discount: couponDiscountApplied,
+                        taxable_amount: finalTotal,
+                        gst_rate: GST_RATE * 100,
+                        gst_amount: gstAmount,
+                        platform_fee: platformFeeAmount,
+                        wallet_used: walletDeduction,
+                        total: totalWithTaxes,
+                        amount_payable: 0,
+                    }
+                };
             }
-
-
-            await transaction.commit();
 
             return {
                 order_id: appointment.id,
                 razorpay_order_id: razorpayOrderId,
-                amount: totalWithTaxes,
+                amount: razorpayPayable,
+                paid_by_wallet: false,
+                wallet_deducted: walletDeduction,
                 currency: "INR",
                 booking_date: booking_date,
-                status: appointmentData.status,
+                status: "booked",
                 pricing: {
                     subtotal: calculatedSubTotal,
                     coupon_discount: couponDiscountApplied,
@@ -1551,7 +1789,9 @@ userappmiddleware.user = {
                     gst_rate: GST_RATE * 100,
                     gst_amount: gstAmount,
                     platform_fee: platformFeeAmount,
-                    total: totalWithTaxes
+                    wallet_used: walletDeduction,
+                    total: totalWithTaxes,
+                    amount_payable: razorpayPayable,
                 }
             };
 
@@ -1563,64 +1803,79 @@ userappmiddleware.user = {
     },
 
     paymentsuccessV2: async ({ body, user }) => {
-        let transaction;
         try {
             const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = body;
 
             const appointment = await userDbController.app.getbooking_2(razorpay_order_id, user.id);
             if (!appointment) throw Error.SomethingWentWrong("Appointment not found");
 
+            const bookingCode = `GLU-${appointment.id}`;
+            const servicePin = String(
+                ((Number(appointment.id) * 7919 + Number(appointment.store_id || 1) * 104729) % 9000) + 1000
+            );
+            const confirmationData = {
+                orderId: appointment.id,
+                bookingCode,
+                servicePin,
+                paymentId: razorpay_payment_id || appointment.payment_id || null,
+                paidAt: new Date().toISOString(),
+            };
+            const confirmed = {
+                success: true,
+                message: "Payment successfully verified and order confirmed",
+                data: confirmationData,
+            };
+
             if (
                 appointment.payment_status === "success" ||
                 appointment.payment_status === "sucssess"
             ) {
-                return {
-                    success: true,
-                    message: "Payment successfully verified and order confirmed",
-                };
+                return confirmed;
             }
 
-            transaction = await connection.transaction();
-
-            const rowsUpdated = await userDbController.app.updatebooking(
-                razorpay_order_id,
-                razorpay_payment_id,
-                razorpay_signature
+            // The signature used to be stored without being checked. Prove the
+            // payment is real before the booking is marked paid.
+            const expectedGatewayRupees = Math.max(
+                0,
+                Math.round((Number(appointment.amount) - (Number(appointment.wallet_used) || 0)) * 100) / 100
             );
+            const verification = await verifyPayment({
+                orderId: razorpay_order_id,
+                paymentId: razorpay_payment_id,
+                signature: razorpay_signature,
+                expectedAmountPaise: Math.round(expectedGatewayRupees * 100),
+            });
+            if (!verification.ok) {
+                console.warn(`[paymentsuccessV2] verification failed for order ${razorpay_order_id}: ${verification.reason}`);
+                throw badRequest("Payment could not be verified");
+            }
 
-            if (rowsUpdated) {
-                if (appointment.is_discounted && appointment.discount_id) {
-                    const couponUsage = await userDbController.app.getCouponUsageCount1(
-                        { coupon_id: appointment.discount_id },
-                        user.id
-                    );
-                    if (!couponUsage) {
-                        await userDbController.app.addUsedCoupons(
-                            appointment.discount_id,
-                            user.id
-                        );
-                    }
-                }
+            const outcome = await finalizeBookingPayment({
+                razorpayOrderId: razorpay_order_id,
+                razorpayPaymentId: razorpay_payment_id,
+                razorpaySignature: razorpay_signature,
+                userId: user.id,
+            });
 
+            if (outcome.result === "already_refunded") {
+                throw badRequest("This booking has already been refunded");
+            }
+            if (outcome.result === "late_unavailable") {
+                throw badRequest(
+                    "Your payment was received after the slot hold expired and the slot is no longer available. Our team will refund you."
+                );
+            }
+            if (outcome.result === "paid") {
                 broadcastNewBooking({
                     id: appointment.id,
                     payable_amount: appointment.amount,
                     status: "booked",
                 });
-
-                await sendBookingConfirmedNotifications(appointment);
-                await sendBookingConfirmedWhatsApp(appointment.id);
             }
 
-            await transaction.commit();
-
-            return {
-                success: true,
-                message: "Payment successfully verified and order confirmed"
-            };
+            return confirmed;
         } catch (error) {
             console.error("paymentsuccessV2 ERROR:", error);
-            if (transaction) await transaction.rollback();
             throw error;
         }
     },
@@ -1804,7 +2059,6 @@ userappmiddleware.user = {
     },
 
     paymentsucssess: async ({ body, user }) => {
-        console.log("🚀 ~ paymentsucssess: ~ body:", body)
         try {
             const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = body;
 
@@ -1820,24 +2074,31 @@ userappmiddleware.user = {
                 return "payment sucssessfull";
             }
 
-            const response = await userDbController.app.updatebooking(razorpay_order_id, razorpay_payment_id, razorpay_signature, user.id, getbooking.store_id);
-            console.log("🚀 ~ response:", response)
-
-            if (!response) {
-                return "payment sucssessfull";
+            const verification = await verifyPayment({
+                orderId: razorpay_order_id,
+                paymentId: razorpay_payment_id,
+                signature: razorpay_signature,
+                expectedAmountPaise: Math.round(Number(getbooking.amount) * 100),
+            });
+            if (!verification.ok) {
+                console.warn(`[paymentsucssess] verification failed for order ${razorpay_order_id}: ${verification.reason}`);
+                throw badRequest("Payment could not be verified");
             }
 
-            const getdata = await userDbController.app.getordredetails(razorpay_order_id);
-            console.log("🚀 ~ getdata:", getdata)
-
-            await userDbController.app.addwalletamount(getdata.store_id, getdata.amount);
-
-            await sendBookingConfirmedNotifications(getdata);
-            await sendBookingConfirmedWhatsApp(getdata.id);
+            // Same finalisation as the webhook and /v2/paymentsuccess.
+            const outcome = await finalizeBookingPayment({
+                razorpayOrderId: razorpay_order_id,
+                razorpayPaymentId: razorpay_payment_id,
+                razorpaySignature: razorpay_signature,
+                userId: user.id,
+            });
+            if (outcome.result === "already_refunded") {
+                throw badRequest("This booking has already been refunded");
+            }
 
             return "payment sucssessfull"
         } catch (error) {
-            ////console.log("🚀 ~ paymentsucssess: ~ error:", error)
+            if (error?.code === "bad-request") throw error;
             throw Error.SomethingWentWrong("Payment Failed");
         }
     },
@@ -1857,6 +2118,17 @@ userappmiddleware.user = {
             const cancelled = []
 
             for (const item of appoinments) {
+                item.total_amount = Number(item.total_amount ?? 0);
+                item.discounted_amount = Number(item.discounted_amount ?? 0);
+                item.gst = Number(item.gst ?? 0);
+                item.platform_fee = item.platform_fee != null ? Number(item.platform_fee) : 3;
+                if (item.refund_amount != null) {
+                    item.refund_amount = Number(item.refund_amount);
+                }
+                item.booking_code = `GLU-${item.id}`;
+                item.service_pin = String(
+                    ((Number(item.id) * 7919 + Number(item.store_id || 1) * 104729) % 9000) + 1000
+                );
                 const bookingDate = new Date(item.booking_date);
                 const today = new Date();
 
@@ -1876,6 +2148,8 @@ userappmiddleware.user = {
             for (const item of appoinments) {
 
                 const getservices = await userDbController.app.getservicebyappoinment(item.id);
+                Object.assign(item, deriveBillLines(item, getservices));
+
                 const new_data = {
                     common_data: item,
                     items: getservices
@@ -2002,20 +2276,25 @@ userappmiddleware.user = {
     },
     addwallet: async ({ body, user }) => {
         try {
-            const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = body.response;
+            const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = body.response || {};
 
-            const updatewallet = await userDbController.app.addwallet(body, user.id);
-
-            const amount = body.amount;
-
-            const type = 'credit'
-
-            const description = "amount added to wallet"
-
-            const updatelogs = await userDbController.app.addlogs(amount, user.id, type, description);
+            // The credit needs a real captured payment, uses the amount Razorpay
+            // reports (never body.amount) and is idempotent per payment.
+            await creditVerifiedTopUp({
+                userId: user.id,
+                razorpayOrderId: razorpay_order_id,
+                razorpayPaymentId: razorpay_payment_id,
+                razorpaySignature: razorpay_signature || null,
+                clientAmount: body.amount,
+            });
 
             return "wallet added sucssesfully"
         } catch (error) {
+            if (error instanceof TopUpError) {
+                console.warn("[addwallet] rejected:", error.message);
+                throw badRequest(error.message);
+            }
+            console.error("[addwallet] error:", error);
             throw Error.SomethingWentWrong();
         }
     },
@@ -2094,6 +2373,8 @@ userappmiddleware.user = {
             const res = await razorpay.orders.create({ amount, currency })
             const razorpay_id = res.id
 
+            // Remember whose top-up this order is, so only they can credit it.
+            await registerTopUpOrder({ userId: user.id, razorpayOrderId: razorpay_id, amountRupees: amount / 100 });
 
             return { order_id: razorpay_id }
 
@@ -2102,13 +2383,17 @@ userappmiddleware.user = {
             throw Error.SomethingWentWrong();
         }
     },
-    getactivecoupons: async ({ body, user }) => {
+    getactivecoupons: async ({ body, query, user }) => {
         try {
             const getcoupons = await userDbController.app.getactivecoupons(body, user.id);
 
             if (!getcoupons || getcoupons.length == 0) {
                 return []
             }
+
+            const storeId = body?.store_id ?? query?.store_id ?? null;
+            const rawCity = body?.city ?? query?.city ?? null;
+            const storeCity = rawCity || (storeId ? await userDbController.app.getStoreCityById(storeId) : null);
 
             for (const item of getcoupons) {
                 item.id = item.id;
@@ -2117,17 +2402,22 @@ userappmiddleware.user = {
                 item.used_count = usageCount;
             }
 
+            const serviceCategoryIds = await userDbController.app.getServiceCategoryIds(
+                parseServiceIds(body?.service_ids ?? query?.service_ids)
+            );
+            const now = new Date();
             const filteredCoupons = getcoupons.filter(coupon => {
+                if (!isCouponValidForContext(coupon, { now, storeCity, storeId, serviceCategoryIds })) {
+                    return false;
+                }
                 if (parseInt(coupon.usage_limit) && parseInt(coupon.usage_limit) > 0) {
                     return coupon.used_count < parseInt(coupon.usage_limit);
                 }
                 return true; // Include coupons with no usage limit
             });
 
-
             return filteredCoupons;
         } catch (error) {
-            //console.log("🚀 ~ getactivecoupons: ~ error:", error)
             throw Error.SomethingWentWrong("could not get active coupons")
         }
 
@@ -2135,9 +2425,16 @@ userappmiddleware.user = {
     validatecoupon: async ({ body, user }) => {
         try {
             const getcoupon = await userDbController.app.validatecoupon(body, user.id);
+            const storeId = body?.store_id ?? null;
+            const rawCity = body?.city ?? null;
+            const storeCity = rawCity || (storeId ? await userDbController.app.getStoreCityById(storeId) : null);
 
-            if (!getcoupon || getcoupon === null || getcoupon === undefined) {
-                return "The coupon is Invalid or has expired"
+            const serviceCategoryIds = await userDbController.app.getServiceCategoryIds(
+                parseServiceIds(body?.service_ids)
+            );
+            if (!getcoupon || !isCouponValidForContext(getcoupon, { now: new Date(), storeCity, storeId, serviceCategoryIds })) {
+                void recordUserEvent({ userId: user?.id, event: "coupon_attempt_failed", couponCode: body?.code });
+                throw Error.BadRequest("The coupon is Invalid or has expired");
             }
 
             void recordUserEvent({ userId: user.id, event: "coupon_apply", couponCode: body.code });
@@ -2145,7 +2442,8 @@ userappmiddleware.user = {
         } catch (error) {
             // Invalid / expired code: a failed attempt (repeated-attempt analytics).
             void recordUserEvent({ userId: user?.id, event: "coupon_attempt_failed", couponCode: body?.code });
-            throw Error.SomethingWentWrong("could not validate coupon")
+            if (error?.status) throw error;
+            throw Error.BadRequest("The coupon is Invalid or has expired");
         }
     },
     getstoresbyserach: async ({ body, user }) => {
@@ -2534,14 +2832,24 @@ userappmiddleware.user = {
     },
 
     getnearbystoresv2: async ({ body, user }) => {
-        const { lat, lng, gender, page, limit } = body;
+        const { lat, lng, gender, page, limit, sort, minRating, minPrice, maxPrice, hasOffers, maxDistance, openNow, serviceIds } = body;
 
         if (!lat || !lng) {
             throw Error.SomethingWentWrong("lat and lng are required");
         }
+        const allowedSorts = ["distance", "rating", "price_asc", "price_desc", "earliest_slot"];
+        const parsedServiceIds = Array.isArray(serviceIds)
+            ? serviceIds.map((v) => String(v).trim()).filter(Boolean)
+            : (typeof serviceIds === "string" && serviceIds.trim() !== ""
+                ? serviceIds.split(",").map((v) => v.trim()).filter(Boolean)
+                : []);
         const parsedPage = page ? Math.max(1, Number(page)) : 1;
-        const parsedLimit = limit ? Math.max(1, Number(limit)) : 10;
-        const radius = 10;
+        // Capped like get-all-stores so a client can never ask for an unbounded page.
+        const parsedLimit = limit ? Math.min(50, Math.max(1, Number(limit) || 10)) : 10;
+        // Search radius in km: the client's maxDistance filter when given, else the 10 km default.
+        // Capped so the bounding box (and the cache key space) stays bounded.
+        const requestedRadius = Number(maxDistance);
+        const radius = Number.isFinite(requestedRadius) && requestedRadius > 0 ? Math.min(requestedRadius, 100) : 10;
 
         // Gender filter logic:
         // male -> male + unisex salons
@@ -2550,22 +2858,36 @@ userappmiddleware.user = {
         let genderFilter = null;
         if (gender) {
             const g = gender.toLowerCase().trim();
-            if (g === "male" || g === "female" || g === "unisex") {
+            if (["male", "female", "unisex", "male_only", "female_only"].includes(g)) {
                 genderFilter = g;
             }
         }
 
-        const { rawData, totalRecords } = await userDbController.app.getNearbyStoresv2({
-            latitude: lat,
-            longitude: lng,
-            gender: genderFilter,
-            radius,
-            user_id: user?.id || null,
-            limit: parsedLimit,
-            page: parsedPage
-        });
+        const [{ rawData, totalRecords }, categoryDiscounts] = await Promise.all([
+            userDbController.app.getNearbyStoresv2({
+                latitude: lat,
+                longitude: lng,
+                gender: genderFilter,
+                radius,
+                user_id: user?.id || null,
+                limit: parsedLimit,
+                page: parsedPage,
+                sort: allowedSorts.includes(sort) ? sort : "distance",
+                minRating: minRating ?? null,
+                minPrice: minPrice ?? null,
+                maxPrice: maxPrice ?? null,
+                hasOffers: hasOffers === true || hasOffers === "true",
+                openNow: openNow === true || openNow === "true" || openNow === 1 || openNow === "1",
+                serviceIds: parsedServiceIds
+            }),
+            getActiveCategoryDiscountsMap(),
+        ]);
 
         const totalPages = Math.ceil(totalRecords / parsedLimit);
+        const pricingCtx = {
+            bookingCount: user?.paid_booking_count ?? null,
+            categoryDiscounts,
+        };
 
         return {
             pagination: {
@@ -2574,12 +2896,16 @@ userappmiddleware.user = {
                 totalRecords,
                 totalPages
             },
-            data: formatNearbyStores(rawData)
+            data: formatNearbyStores(rawData, pricingCtx)
         };
     },
 
     getAllSalons: async (params) => {
-    let result = await userDbController.app.getAllSalons(params);
+    const [initialResult, categoryDiscounts] = await Promise.all([
+        userDbController.app.getAllSalons(params),
+        getActiveCategoryDiscountsMap(),
+    ]);
+    let result = initialResult;
 
     // Fallback if no nearby results
     if (params.lat && params.lng && result.rawData.length === 0) {
@@ -2590,13 +2916,24 @@ userappmiddleware.user = {
         });
     }
 
+    let bookingCount = null;
+    if (params.userId) {
+        const u = await userDbController.Models.User.findOne({
+            where: { id: params.userId },
+            attributes: ["paid_booking_count"],
+            raw: true,
+        });
+        bookingCount = u?.paid_booking_count ?? null;
+    }
+
     return formatSalonList({
         rawData: result.rawData,
         page: params.page,
         limit: params.limit,
         totalRecords: result.totalRecords,
         lat: params.lat,
-        lng: params.lng
+        lng: params.lng,
+        pricingCtx: { bookingCount, categoryDiscounts },
     });
     },
     // getTopSalons: async ({ limit, page, gender, userId, lat, lng }) => {
@@ -2787,9 +3124,9 @@ userappmiddleware.user = {
             message: "Store added to favourites"
         };
     },
-    getFavourites: async (userId) => {
+    getFavourites: async (userId, { lat = null, lng = null } = {}) => {
 
-        const data = await userDbController.app.getUserFavourites(userId);
+        const data = await userDbController.app.getUserFavourites(userId, { lat, lng });
 
         return {
             status: 200,
@@ -2833,11 +3170,13 @@ userappmiddleware.user = {
                 return [];
             }
 
-            return categories.map((item, index) => ({
+            const mapped = categories.map((item) => ({
                 id: item.id,
                 label: item.name,
                 imageUrl: item.image || null,
             }));
+
+            return deduplicateCategoriesByName(mapped);
 
         } catch (error) {
             throw new Error("Failed to fetch categories");
@@ -2862,7 +3201,8 @@ userappmiddleware.user = {
                 slots,
                 amenities,
                 ratingData,
-                workingHours
+                workingHours,
+                reviewTopics
             ] = await Promise.all([
                 userDbController.app.getStoreBasicDetailsv2(store_id),
                 userDbController.app.getStoreServicesv2(store_id, sex),
@@ -2872,12 +3212,25 @@ userappmiddleware.user = {
                 userDbController.app.getSlotsv2(store_id),
                 userDbController.app.getAmenitiesv2(store_id),
                 userDbController.app.getRatingSummaryv2(store_id),
-                userDbController.app.getWorkingHoursv2(store_id)
+                userDbController.app.getWorkingHoursv2(store_id),
+                userDbController.app.getReviewTopicCounts(store_id).catch(() => [])
             ]);
 
             if (!store) {
                 throw Error.NotFound("Salon not found");
             }
+            // A weekly-off day has no opening hours (the booking page already says "Closed").
+            const weeklyOff = await userDbController.Models.StoreWeeklyHolidays.findAll({
+                where: { store_id },
+                attributes: ["weekday"],
+                raw: true,
+            }).catch(() => []);
+            const weeklyOffNames = new Set(
+                weeklyOff.map((w) => weekdayName(normalizeWeekday(w.weekday))).filter(Boolean)
+            );
+            const openSlots = Array.isArray(slots)
+                ? slots.filter((sl) => !weeklyOffNames.has(sl.day))
+                : slots;
             if (user?.id) void recordUserEvent({ userId: user.id, event: "salon_view", storeId: store_id });
             console.log("Raw languages from DB:", languages);
 
@@ -2894,17 +3247,20 @@ userappmiddleware.user = {
                 }))
                 : services;
 
-            return formatSalonResponse({
-                store,
-                services: pricedServices,
-                stylists,
-                reviews,
-                languages,
-                slots,
-                amenities,
-                ratingData,
-                workingHours
-            });
+            return {
+                ...formatSalonResponse({
+                    store,
+                    services: pricedServices,
+                    stylists,
+                    reviews,
+                    languages,
+                    slots: openSlots,
+                    amenities,
+                    ratingData,
+                    workingHours
+                }),
+                reviewTopics,
+            };
 
         } catch (error) {
             throw Error.SomethingWentWrong(error.message);
@@ -3004,9 +3360,41 @@ userappmiddleware.user = {
     //         throw Error.SomethingWentWrong("could not get active coupons");
     //     }
     // },
+    // Home "Welcome gift" pop-up (Figma 04). Returns null once the user has
+    // booked or redeemed the welcome coupon, or when it is not configured.
+    getWelcomeOfferV2: async (req) => {
+        const userId = req.user.id;
+        const code = process.env.WELCOME_COUPON_CODE || "GLOWNEW";
+        const coupon = await userDbController.app.getWelcomeCoupon(code);
+        if (!coupon) return null;
+
+        const [user, used] = await Promise.all([
+            userDbController.Models.User.findOne({
+                where: { id: userId },
+                attributes: ["id", "registered_at", "paid_booking_count"],
+                raw: true,
+            }),
+            userDbController.app.getCouponUsageCountv2(coupon.id, userId),
+        ]);
+        if (!user || Number(user.paid_booking_count || 0) > 0 || used > 0) return null;
+
+        const hours = Number(process.env.WELCOME_OFFER_HOURS || 48);
+        const created = user.registered_at ? new Date(user.registered_at) : null;
+        let validUntil = created ? new Date(created.getTime() + hours * 3600 * 1000) : null;
+        if (coupon.end_date && (!validUntil || new Date(coupon.end_date) < validUntil)) {
+            validUntil = new Date(coupon.end_date);
+        }
+        if (validUntil && validUntil < new Date()) return null;
+
+        return formatWelcomeOffer(coupon, validUntil);
+    },
+
     getactivecouponv2: async (req) => {
         try {
             const userId = req.user.id;
+            const storeId = req.query?.store_id ?? req.body?.store_id ?? null;
+            const rawCity = req.query?.city ?? req.body?.city ?? null;
+            const storeCity = rawCity || (storeId ? await userDbController.app.getStoreCityById(storeId) : null);
 
             const getcoupons = await userDbController.app.getactivecoupons();
             if (!getcoupons?.length) return [];
@@ -3027,7 +3415,14 @@ userappmiddleware.user = {
 
             const couponsWithUsage = await Promise.all(couponPromises);
 
+            const serviceCategoryIds = await userDbController.app.getServiceCategoryIds(
+                parseServiceIds(req.query?.service_ids ?? req.body?.service_ids)
+            );
+            const now = new Date();
             const filteredCoupons = couponsWithUsage.filter(coupon => {
+                if (!isCouponValidForContext(coupon, { now, storeCity, storeId, serviceCategoryIds })) {
+                    return false;
+                }
                 const limit = Number(coupon.usage_limit);
                 if (!isNaN(limit) && limit > 0) {
                     return coupon.used_count < limit;
@@ -3137,7 +3532,14 @@ userappmiddleware.user = {
                 throw Error.Unauthorized("User not authenticated");
             }
 
-            const { firstname, lastname, email, phone, age, gender, dob, city, country } = body;
+            let { name, firstname, lastname, email, phone, age, gender, dob, city, country } = body;
+            if (!firstname && name) {
+                const parts = String(name).trim().split(' ');
+                firstname = parts[0];
+                if (parts.length > 1) {
+                    lastname = parts.slice(1).join(' ');
+                }
+            }
             const profilePic = file ? file.path : body.profilePic;
 
             // Basic validation
@@ -3263,10 +3665,14 @@ userappmiddleware.user = {
         try {
             if (!user?.id) throw Error.Unauthorized("User not authenticated");
             const isOnline = body?.online !== false;
-            await userDbController.Models.UserSession.update(
-                { updated_at: isOnline ? new Date() : new Date(0) },
-                { where: { user_id: user.id, status: "active" } }
-            );
+            // Going to the background is always written; a foreground ping touches the session
+            // row at most once per HEARTBEAT_DB_WRITE_INTERVAL_SECONDS (presence itself is in Redis).
+            if (!isOnline || (await claimUserSessionTouch(user.id))) {
+                await userDbController.Models.UserSession.update(
+                    { updated_at: isOnline ? new Date() : new Date(0) },
+                    { where: { user_id: user.id, status: "active" } }
+                );
+            }
             await recordAppHeartbeat({
                 userId: user.id,
                 online: isOnline,
@@ -3287,6 +3693,412 @@ userappmiddleware.user = {
         } catch (error) {
             if (error.status) throw error;
             throw Error.SomethingWentWrong("Heartbeat failed");
+        }
+    },
+
+    /**
+     * Search individual services by name.
+     * Query params: q, lat, lng, gender, category, page, limit
+     */
+    searchServices: async (req) => {
+        try {
+            const q = req.query?.q || req.body?.q || '';
+            if (!q.trim()) throw { status: 400, message: 'q is required' };
+
+            const lat = req.query?.lat != null ? Number(req.query.lat) : null;
+            const lng = req.query?.lng != null ? Number(req.query.lng) : null;
+            const gender = req.query?.gender || req.body?.gender || null;
+            const category = req.query?.category || req.body?.category || null;
+            const page = parseInt(req.query?.page || req.body?.page || '1', 10);
+            const limit = Math.min(parseInt(req.query?.limit || req.body?.limit || '20', 10), 50);
+
+            const [result, categoryDiscounts] = await Promise.all([
+                userDbController.app.searchServices({
+                    q,
+                    lat: lat != null && !isNaN(lat) ? lat : null,
+                    lng: lng != null && !isNaN(lng) ? lng : null,
+                    gender,
+                    category,
+                    page,
+                    limit,
+                }),
+                getActiveCategoryDiscountsMap(),
+            ]);
+
+            const bookingCount = req.user?.paid_booking_count ?? null;
+            return {
+                ...result,
+                services: applyServicePricing(result.services, bookingCount, categoryDiscounts),
+            };
+        } catch (error) {
+            if (error.status) throw error;
+            throw Error.SomethingWentWrong(error.message || 'Failed to search services');
+        }
+    },
+
+    getBannerOffersV2: async ({ user, body }) => {
+        try {
+            const {
+                bannerId = null,
+                lat = 22.7196,
+                lng = 75.8577,
+                page = 1,
+                limit = 10,
+                sort = "biggest_discount",
+                dealFilter = "all",
+                gender = null,
+                minRating = null,
+                maxPrice = null,
+                maxDistance = 50,
+            } = body || {};
+
+            const parsedLat = Number(lat) || 22.7196;
+            const parsedLng = Number(lng) || 75.8577;
+            const parsedPage = Math.max(1, Number(page) || 1);
+            const parsedLimit = Math.min(50, Math.max(1, Number(limit) || 10));
+
+            let banner = null;
+            if (bannerId != null && String(bannerId).trim() !== "") {
+                banner = await userDbController.Models.Banner.findOne({
+                    where: { id: Number(bannerId), status: "active" },
+                    raw: true,
+                });
+            }
+            if (!banner) {
+                banner = await userDbController.Models.Banner.findOne({
+                    where: { status: "active", place: "user" },
+                    order: [["sort_order", "ASC"], ["id", "DESC"]],
+                    raw: true,
+                });
+            }
+
+            let rawConfig = banner?.campaign_config || null;
+            if (typeof rawConfig === "string") {
+                try {
+                    rawConfig = JSON.parse(rawConfig);
+                } catch (_) {
+                    rawConfig = null;
+                }
+            }
+            const cfg = (rawConfig && typeof rawConfig === "object") ? rawConfig : {};
+
+            const [{ rawData }, categoryDiscounts] = await Promise.all([
+                userDbController.app.getNearbyStoresv2({
+                    latitude: parsedLat,
+                    longitude: parsedLng,
+                    gender,
+                    radius: Math.min(Number(maxDistance) || 50, 100),
+                    user_id: user?.id || null,
+                    limit: 50,
+                    page: 1,
+                    sort: "distance",
+                    minRating: minRating != null ? Number(minRating) : null,
+                    maxPrice: maxPrice != null ? Number(maxPrice) : null,
+                    hasOffers: false,
+                }),
+                getActiveCategoryDiscountsMap(),
+            ]);
+
+            let favoriteIds = new Set();
+            if (user?.id) {
+                const favRows = await userDbController.Models.Favourites.findAll({
+                    where: { user_id: user.id, status: "active" },
+                    attributes: ["store_id"],
+                    raw: true,
+                });
+                favoriteIds = new Set(favRows.map((f) => Number(f.store_id)));
+            }
+
+            const baseFormatted = formatNearbyStores(rawData, {
+                bookingCount: user?.paid_booking_count ?? null,
+                categoryDiscounts,
+            });
+
+            const parseRawServices = (rawList) => {
+                if (Array.isArray(rawList)) return rawList;
+                if (typeof rawList === "string") {
+                    try {
+                        const parsed = JSON.parse(rawList);
+                        return Array.isArray(parsed) ? parsed : [];
+                    } catch (_) {
+                        return [];
+                    }
+                }
+                return [];
+            };
+
+            let globalMinPrice = null;
+            let globalMaxDiscount = 0;
+
+            // A banner can be about one service ("Haircut ₹49"): campaign_config.serviceKeywords
+            // keeps only the services whose name contains one of the words.
+            const serviceKeywords = (Array.isArray(cfg.serviceKeywords) ? cfg.serviceKeywords : [])
+                .map((k) => String(k).trim().toLowerCase())
+                .filter(Boolean);
+            const matchesBanner = (s) =>
+                serviceKeywords.length === 0 ||
+                serviceKeywords.some((k) => String(s.name || "").toLowerCase().includes(k));
+
+            const enriched = baseFormatted.map((formatted, idx) => {
+                const rawStore = rawData[idx] || {};
+                const services = parseRawServices(rawStore.servicesList)
+                    .filter(matchesBanner)
+                    .map((s) => {
+                        const orig = Number(s.price ?? s.discountedPrice ?? 0);
+                        const disc = Number(s.discountedPrice ?? s.price ?? orig);
+                        if (!orig && !disc) return null;
+                        const pct = orig > disc && orig > 0
+                            ? Math.round(((orig - disc) / orig) * 100)
+                            : 0;
+                        if (disc > 0 && (globalMinPrice === null || disc < globalMinPrice)) {
+                            globalMinPrice = disc;
+                        }
+                        if (pct > globalMaxDiscount) {
+                            globalMaxDiscount = pct;
+                        }
+                        return {
+                            name: String(s.name || "").trim(),
+                            price: orig,
+                            discountedPrice: disc,
+                            discountPercent: pct,
+                            savings: Math.max(0, orig - disc),
+                        };
+                    })
+                    .filter((s) => s && s.name.length > 0)
+                    .sort((a, b) => {
+                        if (serviceKeywords.length > 0) return a.discountedPrice - b.discountedPrice;
+                        if ((a.discountedPrice <= 9) !== (b.discountedPrice <= 9)) {
+                            return a.discountedPrice <= 9 ? -1 : 1;
+                        }
+                        if (b.discountPercent !== a.discountPercent) {
+                            return b.discountPercent - a.discountPercent;
+                        }
+                        return a.discountedPrice - b.discountedPrice;
+                    });
+
+                const discountedOnly = services.filter(
+                    (s) => s.discountedPrice < s.price || s.discountedPrice <= 9
+                );
+                const dealSource = serviceKeywords.length > 0 || discountedOnly.length === 0
+                    ? services
+                    : discountedOnly;
+                const featuredDeals = dealSource.slice(0, 2);
+                const topDeal = dealSource[0] || null;
+                const remainingCount = Math.max(0, dealSource.length - 1);
+                const maxOtherPct = dealSource.slice(1).reduce(
+                    (acc, s) => Math.max(acc, s.discountPercent),
+                    0
+                );
+
+                const isFav = favoriteIds.has(Number(formatted.id)) || formatted.isFavorite;
+                const nextSlotShort = formatted.nextSlot
+                    ? String(formatted.nextSlot).replace(/^today,\s*/i, "")
+                    : null;
+
+                return {
+                    ...formatted,
+                    isFavorite: isFav,
+                    isSignature: Boolean(formatted.isPremium || Number(formatted.rating || 0) >= 4.5),
+                    dealsCount: dealSource.length,
+                    nextSlotShort,
+                    featuredDeals,
+                    bestDiscountPercent: topDeal?.discountPercent || 0,
+                    minDealPrice: services.reduce(
+                        (min, s) => Math.min(min, s.discountedPrice),
+                        services[0]?.discountedPrice ?? 999999
+                    ),
+                    highlightDeal: topDeal
+                        ? {
+                              badgeText: topDeal.discountedPrice <= 9
+                                  ? `₹${Math.round(topDeal.discountedPrice)}`
+                                  : topDeal.discountPercent > 0
+                                      ? `${topDeal.discountPercent}%`
+                                      : `₹${Math.round(topDeal.discountedPrice)}`,
+                              isFlatPrice: topDeal.discountedPrice <= 9 || topDeal.discountPercent === 0,
+                              serviceName: topDeal.name,
+                              discountedPrice: Math.round(topDeal.discountedPrice),
+                              originalPrice: topDeal.price > topDeal.discountedPrice
+                                  ? Math.round(topDeal.price)
+                                  : null,
+                              discountPercent: topDeal.discountPercent,
+                          }
+                        : null,
+                    moreDealsLabel: remainingCount > 0
+                        ? (maxOtherPct > 0
+                            ? `+ ${remainingCount} more ${remainingCount === 1 ? "deal" : "deals"} up to ${maxOtherPct}% off`
+                            : `+ ${remainingCount} more ${remainingCount === 1 ? "deal" : "deals"}`)
+                        : null,
+                };
+            });
+
+            const targetedStoreId = banner?.store_id ? Number(banner.store_id) : null;
+            const signaturePool = targetedStoreId
+                ? enriched.filter((s) => Number(s.id) === targetedStoreId).concat(
+                      enriched.filter((s) => Number(s.id) !== targetedStoreId)
+                  )
+                : [...enriched].sort((a, b) => {
+                      if (b.isSignature !== a.isSignature) return b.isSignature ? 1 : -1;
+                      if (b.rating !== a.rating) return b.rating - a.rating;
+                      return (a.distance ?? 999) - (b.distance ?? 999);
+                  });
+
+            const signatureSalons = signaturePool
+                .filter((s) => s.featuredDeals.length > 0)
+                .slice(0, 5);
+
+            let filtered = enriched.filter((s) => s.highlightDeal !== null);
+            switch (String(dealFilter || "all").toLowerCase()) {
+                case "deals_9":
+                    filtered = filtered.filter((s) => s.minDealPrice <= 9);
+                    break;
+                case "under_199":
+                    filtered = filtered.filter((s) => s.minDealPrice <= 199);
+                    break;
+                case "under_499":
+                    filtered = filtered.filter((s) => s.minDealPrice <= 499);
+                    break;
+                case "rating_4":
+                    filtered = filtered.filter((s) => Number(s.rating || 0) >= 4.0);
+                    break;
+                default:
+                    break;
+            }
+
+            // A one-service banner ("Head massage ₹199") lists the cheapest first,
+            // so the price on the banner is what the user sees at the top.
+            const effectiveSort = serviceKeywords.length > 0 && String(sort || "biggest_discount").toLowerCase() === "biggest_discount"
+                ? "price_asc"
+                : sort;
+            switch (String(effectiveSort || "biggest_discount").toLowerCase()) {
+                case "nearest":
+                case "distance":
+                    filtered.sort((a, b) => (a.distance ?? 999) - (b.distance ?? 999));
+                    break;
+                case "rating":
+                    filtered.sort((a, b) => (b.rating || 0) - (a.rating || 0));
+                    break;
+                case "price_asc":
+                    filtered.sort((a, b) => a.minDealPrice - b.minDealPrice);
+                    break;
+                case "biggest_discount":
+                default:
+                    filtered.sort((a, b) => {
+                        if (b.bestDiscountPercent !== a.bestDiscountPercent) {
+                            return b.bestDiscountPercent - a.bestDiscountPercent;
+                        }
+                        return (a.distance ?? 999) - (b.distance ?? 999);
+                    });
+                    break;
+            }
+
+            const totalRecords = filtered.length;
+            const totalPages = Math.max(1, Math.ceil(totalRecords / parsedLimit));
+            const startIdx = (parsedPage - 1) * parsedLimit;
+            const pagedOffers = filtered.slice(startIdx, startIdx + parsedLimit);
+
+            const endsAtDate = banner?.end_date ? new Date(banner.end_date) : null;
+            const validEnd = endsAtDate && !isNaN(endsAtDate.getTime())
+                ? endsAtDate
+                : new Date(Date.now() + ((4 * 24 + 12) * 3600 + 36 * 60) * 1000);
+            const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            const defaultTill = `Till ${validEnd.getUTCDate()} ${months[validEnd.getUTCMonth()]}`;
+
+            // Admin-uploaded banners are auto-named "GloUp Special #129"; the row number is
+            // not something to show a customer.
+            const campaignTitle = cfg.title
+                || String(banner?.name || "").replace(/\s*#\d+\s*$/, "").trim()
+                || "Festive Glow-Up";
+            const heroPriceLabel = cfg.heroPriceLabel || `₹${globalMinPrice ?? 9}`;
+            const defaultPerks = [
+                {
+                    title: heroPriceLabel,
+                    subtitle: "Threading & trims on your first visit",
+                    isAccent: false,
+                },
+                {
+                    title: `${globalMaxDiscount > 0 ? globalMaxDiscount : 60}%`,
+                    subtitle: "Off hair, skin & spa menus",
+                    isAccent: false,
+                },
+                {
+                    title: "Free",
+                    subtitle: "Hair spa on bills above ₹1,499",
+                    isAccent: true,
+                },
+            ];
+
+            const defaultCollage = [];
+
+            return {
+                campaign: {
+                    bannerId: banner?.id ?? null,
+                    title: campaignTitle,
+                    eyebrow: cfg.eyebrow || `GLOUP · ${String(campaignTitle).toUpperCase()}`,
+                    headlinePrefix: cfg.headlinePrefix || "Services from",
+                    heroPriceLabel,
+                    subtitle: cfg.subtitle || banner?.description || `Up to ${globalMaxDiscount > 0 ? globalMaxDiscount : 60}% off at ${Math.max(totalRecords, 1)}+ salons near you`,
+                    endsAt: validEnd.toISOString(),
+                    tillLabel: cfg.tillLabel || defaultTill,
+                    collageImages: Array.isArray(cfg.collageImages) && cfg.collageImages.length >= 3
+                        ? cfg.collageImages.slice(0, 3)
+                        : defaultCollage,
+                    perks: Array.isArray(cfg.perks) && cfg.perks.length > 0
+                        ? cfg.perks
+                        : defaultPerks,
+                    signatureSectionEyebrow: cfg.signatureSectionEyebrow || "HANDPICKED",
+                    signatureSectionTitle: cfg.signatureSectionTitle || "Signature salons",
+                    allOffersEyebrow: cfg.allOffersEyebrow || "ALL OFFERS",
+                    allOffersSuffix: cfg.allOffersSuffix || `salons on ${campaignTitle}`,
+                    terms: cfg.terms || "₹9 deal valid once per user on the first booking, on selected services. Prices include taxes.",
+                    shareText: cfg.shareText || `Check out GloUp ${campaignTitle}! Services starting ${heroPriceLabel} near you.`,
+                },
+                signatureSalons,
+                allOffers: {
+                    pagination: {
+                        page: parsedPage,
+                        limit: parsedLimit,
+                        totalRecords,
+                        totalPages,
+                    },
+                    salons: pagedOffers,
+                },
+            };
+        } catch (error) {
+            console.error("getBannerOffersV2 error:", error);
+            if (error.status) throw error;
+            throw Error.SomethingWentWrong(error.message || "Failed to fetch banner offers");
+        }
+    },
+
+    getNearbyLocalitiesV2: async ({ body }) => {
+        try {
+            const rawLat = body?.lat ?? body?.latitude;
+            const rawLng = body?.lng ?? body?.longitude;
+            const lat = Number(rawLat);
+            const lng = Number(rawLng);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+                throw badRequest("Valid lat and lng are required");
+            }
+
+            const radiusKm = body?.radiusKm != null ? Number(body.radiusKm) : 25;
+            const limit = body?.limit != null ? Number(body.limit) : 8;
+            const q = typeof body?.q === "string" ? body.q.trim() : null;
+
+            const localities = await userDbController.app.getNearbyLocalitiesV2({
+                latitude: lat,
+                longitude: lng,
+                radiusKm,
+                limit,
+                q,
+            });
+
+            return {
+                localities,
+            };
+        } catch (error) {
+            console.error("getNearbyLocalitiesV2 error:", error);
+            if (error.status) throw error;
+            throw Error.SomethingWentWrong(error.message || "Failed to fetch nearby localities");
         }
     },
 

@@ -21,13 +21,69 @@ var CryptoJS = require("crypto-js");
 
 export class partnerauthmiddleware { }
 
+const MAX_OTP_ATTEMPTS = 3;
+
+// Demo partner login for UAT and store review: the same DEMO_AUTH_ENABLED switch
+// as the customer app, so it does nothing where demo login is off. The phones
+// get a fixed OTP (DEMO_AUTH_OTP, default 1234) and no SMS is sent.
+export function demoPartnerAuth(phone) {
+  const enabled = String(process.env.DEMO_AUTH_ENABLED || "").toLowerCase() === "true";
+  const phones = String(process.env.DEMO_PARTNER_PHONES || "9999999998")
+    .split(",")
+    .map((p) => normalizeIndianPhone(p))
+    .filter(Boolean);
+  return {
+    isDemo: enabled && phones.includes(normalizeIndianPhone(phone)),
+    otp: String(process.env.DEMO_AUTH_OTP || "1234").trim(),
+  };
+}
+
+function normalizeIndianPhone(raw) {
+  let digits = String(raw || "").replace(/\D/g, "");
+  if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
+  if (digits.length === 11 && digits.startsWith("0")) digits = digits.slice(1);
+  return digits;
+}
+
+export function resolveOnboardingStage(store) {
+  if (!store) return "welcome";
+  if (
+    store.status === "terminated" ||
+    store.status === "inactive" ||
+    store.completion_status === "terminated"
+  ) {
+    return "blocked";
+  }
+  if (store.completion_status === "suspended") return "suspended";
+  if (store.completion_status === "completed") return "approved";
+  if (store.completion_status === "rejected") return "rejected";
+  if (store.submitted_at) return "under_review";
+  if (!store.store_type || !store.ownership_type) return "salon_type";
+  return "profile";
+}
+
+export function buildPartnerCode(store) {
+  if (!store?.id) return null;
+  return store.partner_code || `GLP-${100000 + Number(store.id)}`;
+}
+
 partnerauthmiddleware.auth = {
 
   otp_login: async ({ body }) => {
-    console.log("🔍 [DEBUG] Starting otp_login process for body:", body);
-    // const validated = await PayloadCompiler.compile(body, "otpLogin");
+    const normalizedPhone = normalizeIndianPhone(body?.phone);
+    if (!/^\d{10}$/.test(normalizedPhone)) {
+      throw Error.BadRequest("Please enter a valid 10-digit mobile number");
+    }
+    body.phone = normalizedPhone;
+    console.log("🔍 [DEBUG] Starting otp_login process for phone:", normalizedPhone);
     const userFound = await partnerDbController.auth.checkPhoneExists(body);
-    console.log("🔍 [DEBUG] checkPhoneExists result:", userFound);
+
+    if (demoPartnerAuth(normalizedPhone).isDemo && userFound) {
+      // Demo partner: no SMS, but the OTP window opens as usual.
+      userFound.expiry = Number(Date.now()) + 300000;
+      await partnerDbController.auth.createOTPExpiry(userFound);
+      return "Otp Sent Successfully";
+    }
     
     if (userFound != null && userFound != undefined && Object.keys(userFound).length != 0) {
       console.log("🔍 [DEBUG] Existing user found. Status:", userFound.status);
@@ -36,13 +92,20 @@ partnerauthmiddleware.auth = {
         throw Error.SomethingWentWrong("Account Terminated");
       } else {
         body.customerId = userFound.id;
+        if (body.whatsapp_alerts !== undefined) {
+          await partnerDbController.auth.updateWhatsAppPreference(
+            userFound.id,
+            normalizedPhone,
+            body.whatsapp_alerts !== false,
+          );
+        }
         try {
           const msgSent = await messagingFunction.sendOTP(userFound);
           console.log("🚀 [OTP] Send result for existing user:", msgSent.data);
           
           var currentDate = Date.now();
           userFound.expiry = Number(currentDate) + Number(300000); // 5 mins
-          var updateUserMeta = await partnerDbController.auth.createOTPExpiry(userFound);
+          await partnerDbController.auth.createOTPExpiry(userFound);
           
           return "Otp Sent Successfully";
         } catch (error) {
@@ -59,7 +122,7 @@ partnerauthmiddleware.auth = {
         try {
           var currentDate = Date.now();
           newUser.expiry = Number(currentDate) + Number(300000);
-          var updateUserMeta = await partnerDbController.auth.createOTPExpiry(newUser);
+          await partnerDbController.auth.createOTPExpiry(newUser);
 
           const msgSent = await messagingFunction.sendOTP(newUser);
           console.log("🚀 [OTP] Send result for new user:", msgSent.data);
@@ -75,38 +138,72 @@ partnerauthmiddleware.auth = {
     }
   },
 
+  retry_otp: async ({ body }) => {
+    const normalizedPhone = normalizeIndianPhone(body?.phone);
+    if (!/^\d{10}$/.test(normalizedPhone)) {
+      throw Error.BadRequest("Please enter a valid 10-digit mobile number");
+    }
+    const userFound = await partnerDbController.auth.checkPhoneExists({
+      phone: normalizedPhone,
+    });
+    if (!userFound) {
+      throw Error.BadRequest("Please request an OTP first");
+    }
+    if (userFound.status === "terminated" || userFound.status === "inactive") {
+      throw Error.SomethingWentWrong("Account Terminated");
+    }
+    const retrytype = body?.retrytype === "text" ? "text" : "voice";
+    await messagingFunction.retryOTP({ phone: normalizedPhone, retrytype });
+    await partnerDbController.auth.createOTPExpiry({
+      id: userFound.id,
+      expiry: Date.now() + 300000,
+    });
+    return {
+      message:
+        retrytype === "voice"
+          ? "Voice OTP call requested"
+          : "OTP resent successfully",
+      retrytype,
+    };
+  },
+
   otp_verify: async ({ body }, device) => {
-    console.log("🔍 [DEBUG] Starting otp_verify for body:", body);
+    const normalizedPhone = normalizeIndianPhone(body?.phone);
+    if (!/^\d{10}$/.test(normalizedPhone)) {
+      throw Error.BadRequest("Please enter a valid 10-digit mobile number");
+    }
+    body.phone = normalizedPhone;
+    console.log("🔍 [DEBUG] Starting otp_verify for phone:", normalizedPhone);
     const passwordSecret = process.env.passwordSecret;
     const userFound = await partnerDbController.auth.checkPhoneExists(body);
-    console.log("🔍 [DEBUG] checkPhoneExists result:", userFound);
 
     if (userFound != null && userFound != undefined && Object.keys(userFound).length != 0) {
-      console.log("🔍 [DEBUG] User record found. Checking OTP expiry...");
+      if (Number(userFound.otp_attempts || 0) >= MAX_OTP_ATTEMPTS) {
+        throw Error.BadRequest("Too many wrong OTP attempts. Request a new OTP.");
+      }
+
       var currentTime = Number(Date.now());
       var expiryMinutes = Number(300000); // 5 mins
-      var expiryTime = new Date(userFound.otpExpiration).getTime();
+      var expiryTime = userFound.otpExpiration
+        ? new Date(userFound.otpExpiration).getTime()
+        : 0;
       var initiatedTime = expiryTime - expiryMinutes;
       var expired = currentTime - initiatedTime;
 
-      console.log(`🔍 [DEBUG] Time Analysis: Current=${currentTime}, Expiry=${expiryTime}, Diff=${expired}`);
-
-      if (expired <= expiryMinutes) {
-        console.log("🔍 [DEBUG] OTP is theoretically within time window.");
-
+      if (expiryTime > 0 && expired <= expiryMinutes) {
         // Real OTP verify via MSG91
-        let verifyMsg = await messagingFunction.verifyOTP(body);
+        const demo = demoPartnerAuth(normalizedPhone);
+        let verifyMsg = demo.isDemo
+          ? { data: { type: String(body?.otp ?? "").trim() === demo.otp ? "success" : "error" } }
+          : await messagingFunction.verifyOTP(body);
         console.log("🔍 [OTP] Verify result:", verifyMsg.data);
 
         if (verifyMsg.data.type == "success") {
-          console.log("🔍 [DEBUG] OTP validation successful. Updating expiry...");
-          var updateUserMeta = await partnerDbController.auth.updateOTPExpiry(userFound);
+          await partnerDbController.auth.updateOTPExpiry(userFound);
           
-          console.log("🔍 [DEBUG] Generating JWT for partner ID:", userFound.id);
           const token = await authentications.generatePartnerJWt({ id: userFound.id, status: "active" });
 
           if (token) {
-            console.log("🔍 [DEBUG] JWT generated. Encrypting token...");
             var encryptedToken = CryptoJS.AES.encrypt(token, passwordSecret).toString();
             const isRegister = !!(
               userFound.name ||
@@ -114,40 +211,84 @@ partnerauthmiddleware.auth = {
               userFound.address_id ||
               userFound.docs
             );
-            console.log("🔍 [DEBUG] isRegister calculated:", isRegister);
 
-            console.log("🔍 [DEBUG] Creating session record...");
             const addSession = await partnerDbController.auth.createSession(encryptedToken, device, userFound.id);
-            console.log("🔍 [DEBUG] createSession result:", addSession);
 
             if (addSession) {
-              console.log("✅ [DEBUG] Login process completed successfully.");
+              const onboarding = await partnerDbController.app.getOnboardingStateV2(userFound.id);
+              const partnerCode =
+                onboarding.partner_code ||
+                (userFound.completion_status === "completed" ? buildPartnerCode(userFound) : null);
+              if (userFound.completion_status === "completed" && !userFound.partner_code && partnerCode) {
+                await partnerDbController.Models.Store.update(
+                  { partner_code: partnerCode },
+                  { where: { id: userFound.id } },
+                );
+              }
               return {
                 token: encryptedToken,
-                name: userFound.name,
-                isRegister
+                store_id: userFound.id,
+                name: onboarding.name || userFound.name,
+                phone: userFound.phone,
+                isRegister,
+                completion_status: onboarding.completion_status || "pending",
+                status: onboarding.status || "active",
+                submitted_at: onboarding.submitted_at || null,
+                approved_at: onboarding.approved_at || null,
+                partner_code: partnerCode,
+                onboarding_stage: onboarding.onboarding_stage,
+                missing_sections: onboarding.missing_sections,
+                first_missing_step: onboarding.first_missing_step,
+                is_profile_complete: onboarding.is_profile_complete,
+                rejection_reason: onboarding.rejection_reason || null,
               };
             } else {
-              console.error("❌ [DEBUG] Failed to create session record.");
               throw Error.SomethingWentWrong("Session creation failed");
             }
 
           } else {
-            console.error("❌ [DEBUG] Token generation failed.");
             throw Error.SomethingWentWrong();
           }
         } else if (verifyMsg.data.type == "error") {
-          console.error("❌ [DEBUG] Verification returned error:", verifyMsg.data.message);
-          throw Error.SomethingWentWrong(verifyMsg.data.message);
+          const attempts = await partnerDbController.auth.incrementOtpAttempts(userFound.id);
+          const remaining = Math.max(0, MAX_OTP_ATTEMPTS - attempts);
+          const msg =
+            remaining > 0
+              ? `Wrong OTP · ${remaining} ${remaining === 1 ? "try" : "tries"} left`
+              : "Too many wrong OTP attempts. Request a new OTP.";
+          throw Error.BadRequest(msg);
         }
       } else {
-        console.warn("⚠️ [DEBUG] OTP code expired.");
-        throw Error.SomethingWentWrong("Code Expired");
+        throw Error.BadRequest("OTP expired. Please request a new one.");
       }
     } else {
-      console.warn("⚠️ [DEBUG] User not found during verification.");
-      throw Error.SomethingWentWrong("User Not Found");
+      throw Error.BadRequest("User Not Found");
     }
+  },
+
+  getSession: async ({ user }) => {
+    if (!user?.id) {
+      throw Error.AuthenticationFailed();
+    }
+    const onboarding = await partnerDbController.app.getOnboardingStateV2(user.id);
+    const partnerCode =
+      onboarding.partner_code ||
+      (user.completion_status === "completed" ? buildPartnerCode(user) : null);
+    return {
+      store_id: user.id,
+      name: onboarding.name || user.name || null,
+      phone: user.phone || null,
+      completion_status: onboarding.completion_status || "pending",
+      status: onboarding.status || "active",
+      submitted_at: onboarding.submitted_at || null,
+      approved_at: onboarding.approved_at || null,
+      partner_code: partnerCode,
+      onboarding_stage: onboarding.onboarding_stage,
+      missing_sections: onboarding.missing_sections,
+      first_missing_step: onboarding.first_missing_step,
+      is_profile_complete: onboarding.is_profile_complete,
+      rejection_reason: onboarding.rejection_reason || null,
+    };
   },
 
 

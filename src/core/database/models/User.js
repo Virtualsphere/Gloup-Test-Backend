@@ -1,4 +1,5 @@
 import sequelize from "sequelize";
+import { invalidateUserCacheAfter, invalidateAllUserCache } from "../../utils/userCache.js";
 const { Model, DataTypes } = sequelize;
 import { connection } from "../connection.js";
 class User extends Model { }
@@ -622,7 +623,7 @@ appointments.init({
     allowNull: true,
   },
   amount: {
-    type: DataTypes.BIGINT,
+    type: DataTypes.DECIMAL(10, 2),
     allowNull: true,
   },
   slot_id: {
@@ -658,7 +659,7 @@ appointments.init({
     allowNull: true,
   },
   discounted_amount: {
-    type: DataTypes.BIGINT,
+    type: DataTypes.DECIMAL(10, 2),
     allowNull: true,
   },
   discount_id: {
@@ -666,7 +667,7 @@ appointments.init({
     allowNull: true,
   },
   gst: {
-    type: DataTypes.BIGINT,
+    type: DataTypes.DECIMAL(10, 2),
     allowNull: true,
   },
   // Platform fee (rupees) charged to the customer on this booking.
@@ -674,6 +675,12 @@ appointments.init({
     type: DataTypes.DECIMAL(10, 2),
     allowNull: false,
     defaultValue: 3,
+  },
+  // Amount (rupees) deducted from GloUp Wallet for this booking.
+  wallet_used: {
+    type: DataTypes.DECIMAL(10, 2),
+    allowNull: false,
+    defaultValue: 0,
   },
   status: {
     type: DataTypes.ENUM('booked', 'cancelled', 'completed', 'confirmed', 'refunded', 'pending'),
@@ -743,6 +750,34 @@ appointments.init({
   },
   refund_reference: {
     type: DataTypes.STRING(100),
+    allowNull: true
+  },
+  // Razorpay refunds started from the admin panel (migration 20261207120000,
+  // bookingRefundService.js). refund_status: processing | processed | failed.
+  refund_status: {
+    type: DataTypes.STRING(20),
+    allowNull: true
+  },
+  // instant | normal
+  refund_speed: {
+    type: DataTypes.STRING(10),
+    allowNull: true
+  },
+  razorpay_refund_id: {
+    type: DataTypes.STRING(64),
+    allowNull: true
+  },
+  refund_error: {
+    type: DataTypes.STRING(255),
+    allowNull: true
+  },
+  refund_requested_at: {
+    type: DataTypes.DATE,
+    allowNull: true
+  },
+  // Refund WhatsApp already sent: initiated | credited.
+  refund_notice: {
+    type: DataTypes.STRING(20),
     allowNull: true
   },
 }, {
@@ -971,7 +1006,7 @@ user_transaction_logs.init({
     allowNull: true
   },
   transaction_amount: {
-    type: DataTypes.BIGINT,
+    type: DataTypes.DECIMAL(10, 2),
     allowNull: true
   },
   description: {
@@ -1052,5 +1087,35 @@ GuestDetails.init({
   timestamps: true,
   freezeTableName: true,
 });
+
+// ---- authenticated-user cache invalidation (see utils/userCache.js) ----
+// Every write path that changes a User row clears the cached copy once it is
+// committed. Model.update / instance saves fire hooks; Model.increment does not,
+// so it is wrapped here to keep the wallet / paid_booking_count writes covered.
+const scalarId = (id) => (typeof id === "number" || typeof id === "string" ? id : null);
+
+const invalidateByWhere = (options) => {
+  const id = scalarId(options?.where?.id);
+  if (id !== null) return invalidateUserCacheAfter(options?.transaction, id);
+  // Update/destroy that does not name one user: drop every cached copy.
+  const tx = options?.transaction;
+  if (tx && typeof tx.afterCommit === "function") {
+    tx.afterCommit(() => invalidateAllUserCache());
+    return undefined;
+  }
+  return invalidateAllUserCache();
+};
+
+User.addHook("afterUpdate", (user, options) => invalidateUserCacheAfter(options?.transaction, user.id));
+User.addHook("afterDestroy", (user, options) => invalidateUserCacheAfter(options?.transaction, user.id));
+User.addHook("afterBulkUpdate", invalidateByWhere);
+User.addHook("afterBulkDestroy", invalidateByWhere);
+
+const originalIncrement = User.increment.bind(User);
+User.increment = async function incrementAndInvalidate(fields, options) {
+  const result = await originalIncrement(fields, options);
+  await invalidateByWhere(options);
+  return result;
+};
 
 export { User, OtpLogs, UserSession, UserAppSessions, UserEvents, UserLocations, UserAttribution, UserFeedback, Payments, WalletLogs, appointments, appointment_items, user_cart, Reviews, Favourites, user_transaction_logs, refund_requests, NotificationLogs, UsedCoupons, DiscountsUsed, AccountLogs, GuestDetails };

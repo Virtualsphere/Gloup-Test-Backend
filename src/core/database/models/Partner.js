@@ -24,10 +24,6 @@ Store.init({
     type: DataTypes.STRING,
     allowNull: true,
   },
-  website: {
-    type: DataTypes.STRING,
-    allowNull: true,
-  },
   images: {
     type: DataTypes.TEXT("long"),
     allowNull: true,
@@ -149,7 +145,6 @@ Store.init({
   logo: { type: DataTypes.STRING, allowNull: true },
   services_provided_for: { type: DataTypes.JSON, allowNull: true },   // recommended
   languages: { type: DataTypes.JSON, allowNull: true },               // recommended
-  is_premium: { type: DataTypes.BOOLEAN, allowNull: true },
   referral_id: {
     type: DataTypes.STRING,
     allowNull: true
@@ -163,6 +158,42 @@ Store.init({
     allowNull: false,
     defaultValue: 0,
   },
+  // Admin Edit Salon V2 profile (migration 20261201120000-store-profile-fields).
+  // opening_time / closing_time / working_days are display-only: never used
+  // for slots, booking or the apps.
+  owner_name: { type: DataTypes.STRING(120), allowNull: true },
+  salon_classification: { type: DataTypes.STRING(1), allowNull: true },
+  gloup_offer_status: { type: DataTypes.STRING(30), allowNull: true },
+  ownership_type: { type: DataTypes.STRING(30), allowNull: true },
+  uses_computer: { type: DataTypes.BOOLEAN, allowNull: true },
+  uses_billing_software: { type: DataTypes.BOOLEAN, allowNull: true },
+  billing_software_name: { type: DataTypes.STRING(100), allowNull: true },
+  opening_date: { type: DataTypes.DATEONLY, allowNull: true },
+  chair_count: { type: DataTypes.INTEGER, allowNull: true },
+  employee_count: { type: DataTypes.INTEGER, allowNull: true },
+  opening_time: { type: DataTypes.TIME, allowNull: true },
+  closing_time: { type: DataTypes.TIME, allowNull: true },
+  working_days: { type: DataTypes.JSON, allowNull: true },
+  amenities_other: { type: DataTypes.STRING(255), allowNull: true },
+  notes: { type: DataTypes.TEXT, allowNull: true },
+  // Partner App V1 Workflows — Onboarding, KYC/Payout, Review & OTP retry
+  salon_phone: { type: DataTypes.STRING(20), allowNull: true },
+  whatsapp_alerts: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+  pan_number: { type: DataTypes.STRING(10), allowNull: true },
+  gstin: { type: DataTypes.STRING(15), allowNull: true },
+  payout_mode: { type: DataTypes.STRING(16), allowNull: true, defaultValue: 'bank' },
+  upi_id: { type: DataTypes.STRING(120), allowNull: true },
+  bank_doc_url: { type: DataTypes.STRING(500), allowNull: true },
+  bank_verified: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+  documents_checked: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+  rejection_reason: { type: DataTypes.TEXT, allowNull: true },
+  submitted_at: { type: DataTypes.DATE, allowNull: true },
+  approved_at: { type: DataTypes.DATE, allowNull: true },
+  partner_code: { type: DataTypes.STRING(24), allowNull: true },
+  otp_attempts: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+  shifts: { type: DataTypes.JSON, allowNull: true },
+  is_online: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+  security_deposit: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 2000 },
 }, {
   sequelize: connection,
   timestamps: true,
@@ -376,6 +407,11 @@ StoreServices.init({
     type: DataTypes.ENUM('male', 'female', 'unisex'),
     allowNull: true,
   },
+  // Optional picture of this one service; the category picture is used when empty.
+  image: {
+    type: DataTypes.STRING(512),
+    allowNull: true,
+  },
   tier_discounts: {
     type: DataTypes.JSON,
     allowNull: true,
@@ -441,6 +477,20 @@ PartnerNotificationLogs.init({
   },
   status: {
     type: DataTypes.ENUM('active', 'inactive'),
+    allowNull: true,
+  },
+  category: {
+    type: DataTypes.STRING(32),
+    allowNull: true,
+    defaultValue: 'booking',
+  },
+  is_read: {
+    type: DataTypes.BOOLEAN,
+    allowNull: false,
+    defaultValue: false,
+  },
+  read_at: {
+    type: DataTypes.DATE,
     allowNull: true,
   },
   date: {

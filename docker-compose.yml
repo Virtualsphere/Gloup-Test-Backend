@@ -39,7 +39,7 @@ services:
     env_file:
       - .env
 
-    environment:
+    environment: &app-env
       NODE_ENV: production
       NODE_OPTIONS: "--dns-result-order=ipv4first"
       DB_HOST: db
@@ -62,7 +62,7 @@ services:
     ports:
       - "${HOST_PORT:-5678}:${APP_PORT:-5678}"
 
-    volumes:
+    volumes: &app-volumes
       - ./upload:/app/upload
       - ./config/firebase.json:/app/config/firebase.json:ro
 
@@ -84,6 +84,31 @@ services:
     security_opt:
       - no-new-privileges:true
 
+    tmpfs:
+      - /tmp:noexec,nosuid,size=100m
+
+  # Background worker: notifications, WhatsApp and invoice PDFs. Idle until QUEUE_MODE=queue
+  # is set for the app (the default, QUEUE_MODE=inline, runs those jobs in the API process).
+  # Scale it independently:  docker compose up -d --scale worker=2
+  worker:
+    image: gloup-api:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    env_file:
+      - .env
+    environment: *app-env
+    command: ["node", "worker.js"]
+    volumes: *app-volumes
+    dns:
+      - 8.8.8.8
+      - 8.8.4.4
+    shm_size: "256mb"
+    security_opt:
+      - no-new-privileges:true
     tmpfs:
       - /tmp:noexec,nosuid,size=100m
 

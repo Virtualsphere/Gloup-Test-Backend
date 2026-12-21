@@ -1,6 +1,8 @@
 import require from "requirejs";
 import * as Error from "../../errors/ErrorConstant.js";
-import { connection } from "../connection.js";
+import { connection, runRead } from "../connection.js";
+import { cacheAside } from "../../utils/cache.js";
+import { overlayFavourites } from "../../services/favouritesOverlay.js";
 import * as Models from "../models/index.js";
 import { deleteuser, gettransactions, validatecoupon } from "../../../User/controller/userappcontroller.js";
 import { getdeviceId } from "../../../User/controller/userauthcontroller.js";
@@ -18,7 +20,11 @@ import {
   weekdayName,
 } from "../../utils/storeHolidays.js";
 import { resolveDiscountedAmount, getActiveCategoryDiscountsMap } from "../../utils/servicePricing.js";
+import { escapeLikePattern } from "../../utils/sqlAndCouponHelpers.js";
 import { resolveClientPlatform } from "../../utils/appUsageTracker.js";
+import { syncUserLoyaltyStatus } from "../../services/loyalty.js";
+import { SLOT_OCCUPANCY_SQL, SLOT_OCCUPANCY_SQL_ALIASED } from "../../services/slotOccupancy.js";
+import { expirePendingAppointments as expirePendingAppointmentsJob } from "../../services/appointmentExpiry.js";
 import { bookingLocationSnapshot } from "../../utils/userLocation.js";
 import { BANNER_ORDER, liveBannerWhere } from "../../utils/banners.js";
 
@@ -28,39 +34,6 @@ var randomize = require('randomatic');
 
 // Slot is occupied when paid, or unpaid checkout is still within the 5-minute hold.
 // Uses payment_status (not status='pending') so production DB enum needs no migration.
-const SLOT_OCCUPANCY_SQL = `
-  (
-    status IN ('confirmed', 'completed')
-    OR (status = 'booked' AND payment_status IN ('success', 'sucssess'))
-    OR (payment_status = 'pending' AND created_at >= NOW() - INTERVAL 5 MINUTE)
-  )
-`;
-const SLOT_OCCUPANCY_SQL_ALIASED = SLOT_OCCUPANCY_SQL.replace(/\bstatus\b/g, 'a.status').replace(/\bpayment_status\b/g, 'a.payment_status').replace(/\bcreated_at\b/g, 'a.created_at');
-
-// Recomputes User.loyalty_status from the row's current paid_booking_count
-// (single atomic UPDATE, no separate read) — call right after that counter
-// is incremented. Tiers: 0 -> new_user, 1 -> first_booking, 2-4 -> repeat,
-// 5-9 -> loyal, 10+ -> vip.
-async function syncUserLoyaltyStatus(userId, transaction) {
-  await connection.query(
-    `
-    UPDATE \`User\` SET \`loyalty_status\` = CASE
-      WHEN \`paid_booking_count\` <= 0 THEN 'new_user'
-      WHEN \`paid_booking_count\` = 1 THEN 'first_booking'
-      WHEN \`paid_booking_count\` <= 4 THEN 'repeat'
-      WHEN \`paid_booking_count\` <= 9 THEN 'loyal'
-      ELSE 'vip'
-    END
-    WHERE \`id\` = :userId
-    `,
-    {
-      replacements: { userId },
-      type: Sequelize.QueryTypes.UPDATE,
-      transaction,
-    }
-  );
-}
-
 const formatDuration = (duration) => {
   if (!duration) return null;
 
@@ -436,6 +409,145 @@ userDbController.auth = {
   }
 }
 
+const NEXT_SLOT_JOIN_SQL = `
+  LEFT JOIN (
+      SELECT sl.store_id,
+             TRIM(TIME_FORMAT(
+               MIN(CASE
+                 WHEN LOWER(sl.day) = LOWER(DAYNAME(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30')))
+                  AND sl.\`from\` >= TIME(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM StoreWeeklyHolidays swh
+                    WHERE swh.store_id = sl.store_id
+                      AND swh.weekday = DAYOFWEEK(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30')) - 1
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM StoreHolidays sh
+                    WHERE sh.store_id = sl.store_id
+                      AND sh.holiday_date = DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'))
+                  )
+                 THEN sl.\`from\`
+               END),
+               '%l:%i %p'
+             )) AS nextSlotToday,
+             TRIM(TIME_FORMAT(
+               MIN(CASE
+                 WHEN LOWER(sl.day) = LOWER(DAYNAME(DATE_ADD(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'), INTERVAL 1 DAY)))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM StoreWeeklyHolidays swh2
+                    WHERE swh2.store_id = sl.store_id
+                      AND swh2.weekday = DAYOFWEEK(DATE_ADD(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'), INTERVAL 1 DAY)) - 1
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM StoreHolidays sh2
+                    WHERE sh2.store_id = sl.store_id
+                      AND sh2.holiday_date = DATE(DATE_ADD(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'), INTERVAL 1 DAY))
+                  )
+                 THEN sl.\`from\`
+               END),
+               '%l:%i %p'
+             )) AS nextSlotTomorrow
+      FROM Slots sl
+      WHERE sl.status = 'active'
+      GROUP BY sl.store_id
+  ) SL ON SL.store_id = S.id
+`;
+
+const HOME_CATEGORY_TO_SERVICE_IDS = {
+  56: [5, 19, 27, 28],           // Haircut
+  55: [6, 20, 21],               // Beard
+  54: [7, 18, 22, 23, 25, 26, 30], // Facial
+  53: [12, 13],                  // Nails
+  52: [17, 29, 31],              // Massage
+  51: [3, 14, 15],               // Makeup
+  50: [4, 10],                   // Styling (Haircuts / Hair Spa are their own categories)
+  49: [9, 24],                   // Threading
+};
+
+const CATEGORY_KEYWORD_MAP = [
+  [/hair\s*cut|haircut/, [5, 19, 27, 28]],
+  [/beard|shave|trim/, [6, 20, 21]],
+  [/facial|clean|skin|detan|de-tan|bleach/, [7, 18, 22, 23, 25, 26, 30]],
+  [/nail|manicure|pedicure/, [12, 13]],
+  [/massage|spa/, [11, 17, 29, 31]],
+  [/makeup|bridal/, [3, 14, 15]],
+  [/styl|color|colour|keratin/, [4, 10]],
+  [/thread|eyebrow|wax/, [8, 9, 24]],
+];
+
+async function resolveServiceCategoryIds(rawCategory) {
+  const trimmed = rawCategory != null ? String(rawCategory).trim() : "";
+  if (!trimmed || trimmed.toLowerCase() === "all") return [];
+  const numId = Number(trimmed);
+  const ids = new Set();
+  if (Number.isFinite(numId) && numId > 0) {
+    ids.add(numId);
+    const mapped = HOME_CATEGORY_TO_SERVICE_IDS[numId];
+    if (mapped) mapped.forEach((id) => ids.add(id));
+  }
+
+  let lookupName = trimmed.toLowerCase();
+  if (Number.isFinite(numId) && numId > 0 && !HOME_CATEGORY_TO_SERVICE_IDS[numId]) {
+    const [rows] = await connection.query(
+      "SELECT name FROM category WHERE id = :id LIMIT 1",
+      { replacements: { id: numId } }
+    );
+    if (rows?.[0]?.name) {
+      lookupName = String(rows[0].name).toLowerCase();
+    }
+  }
+  for (const [pattern, catIds] of CATEGORY_KEYWORD_MAP) {
+    if (pattern.test(lookupName)) {
+      catIds.forEach((id) => ids.add(id));
+    }
+  }
+  return Array.from(ids);
+}
+
+const OPEN_NOW_EXISTS_SQL = `
+  EXISTS (
+    SELECT 1
+    FROM Slots sl_o
+    WHERE sl_o.store_id = S.id
+      AND sl_o.status = 'active'
+      AND LOWER(sl_o.day) = LOWER(DAYNAME(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30')))
+      AND NOT EXISTS (
+        SELECT 1 FROM StoreWeeklyHolidays swh_o
+        WHERE swh_o.store_id = S.id
+          AND swh_o.weekday = DAYOFWEEK(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30')) - 1
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM StoreHolidays sh_o
+        WHERE sh_o.store_id = S.id
+          AND sh_o.holiday_date = DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'))
+      )
+    GROUP BY sl_o.store_id
+    HAVING TIME(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30')) BETWEEN MIN(sl_o.\`from\`) AND MAX(sl_o.\`to\`)
+  )
+`;
+
+async function resolveFilterServiceCategoryIds(serviceIds = []) {
+  if (!Array.isArray(serviceIds) || serviceIds.length === 0) return [];
+  const merged = new Set();
+  for (const item of serviceIds) {
+    const resolved = await resolveServiceCategoryIds(item);
+    resolved.forEach((id) => merged.add(id));
+  }
+  return Array.from(merged);
+}
+
+function tokenizeSearchTerms(rawQuery) {
+  const normalized = String(rawQuery || "")
+    .replace(/\bsaloons?\b/gi, "salon")
+    .trim();
+  if (!normalized) return [];
+  return normalized
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .slice(0, 4);
+}
+
 userDbController.app = {
   getprofile: async (id) => {
     try {
@@ -653,18 +765,23 @@ userDbController.app = {
   },
   validatecoupon: async (data, id) => {
     try {
+      const code = String(data?.code || "").trim();
+      if (!code) {
+        throw Error.BadRequest("Coupon code is required");
+      }
       const coupon = await userDbController.Models.Coupons.findOne({
         where: {
-          code: data.code,
+          code,
           status: "active",
         }
-      })
+      });
 
       if (!coupon) {
         throw Error.BadRequest(`Invalid or inactive coupon code: ${code}`);
       }
       return coupon;
     } catch (error) {
+      if (error?.status) throw error;
       throw Error.SomethingWentWrong();
     }
   },
@@ -675,13 +792,14 @@ userDbController.app = {
           id: data,
           status: "active",
         }
-      })
+      });
 
       if (!coupon) {
-        throw Error.BadRequest(`Invalid or inactive coupon code: ${code}`);
+        throw Error.BadRequest(`Invalid or inactive coupon id: ${data}`);
       }
       return coupon;
     } catch (error) {
+      if (error?.status) throw error;
       throw Error.SomethingWentWrong();
     }
   },
@@ -701,11 +819,22 @@ userDbController.app = {
           id: couponid,
           status: "active"
         },
-        attributes: ['id', 'usage_limit', 'discount_type', 'discount_value']
+        attributes: ['id', 'usage_limit', 'discount_type', 'discount_value', 'service_category_ids']
       })
     } catch (error) {
       throw Error.SomethingWentWrong();
     }
+  },
+  getWelcomeCoupon: async (code) => {
+    const now = new Date();
+    const coupon = await userDbController.Models.Coupons.findOne({
+      where: { code, status: "active" },
+      raw: true,
+    });
+    if (!coupon) return null;
+    if (coupon.start_date && new Date(coupon.start_date) > now) return null;
+    if (coupon.end_date && new Date(coupon.end_date) < now) return null;
+    return coupon;
   },
   getactivecoupons: async (id) => {
     try {
@@ -716,6 +845,57 @@ userDbController.app = {
       })
     } catch (error) {
       throw Error.SomethingWentWrong();
+    }
+  },
+  /** Servicecategory ids of the given StoreServices ids (null when none are given). */
+  getServiceCategoryIds: async (serviceIds) => {
+    const ids = (Array.isArray(serviceIds) ? serviceIds : [])
+      .map(Number)
+      .filter((n) => Number.isFinite(n) && n > 0);
+    if (ids.length === 0) return null;
+    const rows = await connection.query(
+      "SELECT DISTINCT service_category FROM StoreServices WHERE id IN (:ids)",
+      { replacements: { ids }, type: Sequelize.QueryTypes.SELECT }
+    );
+    return rows.map((r) => Number(r.service_category)).filter((n) => Number.isFinite(n));
+  },
+  /**
+   * How many of a salon's active reviews talk about each topic (Figma review
+   * buttons: "Hygiene · 212", "On time · 180"). Topics come from words in the
+   * review text; only topics that are mentioned are returned, most-mentioned first.
+   */
+  getReviewTopicCounts: async (storeId) => {
+    const TOPICS = [
+      ["hygiene", "Hygiene", ["clean", "hygien", "sanit"]],
+      ["on_time", "On time", ["punctual", "on time", "on-time", "zero waiting", "no wait", "quick"]],
+      ["staff", "Staff", ["staff", "stylist", "team", "courteous", "polite", "welcoming", "friendly", "skilled"]],
+      ["value", "Value", ["pricing", "price", "rupee", "worth", "value", "afford"]],
+      ["ambience", "Ambience", ["ambiance", "ambience", "lounge", "music", "decor"]],
+    ];
+    const selects = TOPICS.map(([key, , words]) => {
+      const cond = words.map((w) => `LOWER(review_description) LIKE '%${w}%'`).join(" OR ");
+      return `SUM(CASE WHEN ${cond} THEN 1 ELSE 0 END) AS ${key}`;
+    }).join(", ");
+    const [row] = await connection.query(
+      `SELECT ${selects} FROM Reviews WHERE store_id = :storeId AND status = 'active' AND review_description IS NOT NULL`,
+      { replacements: { storeId }, type: Sequelize.QueryTypes.SELECT }
+    );
+    return TOPICS
+      .map(([key, label]) => ({ key, label, count: Number(row?.[key] || 0) }))
+      .filter((t) => t.count > 0)
+      .sort((a, b) => b.count - a.count);
+  },
+  getStoreCityById: async (storeId) => {
+    if (!storeId) return null;
+    try {
+      const addr = await userDbController.Models.PartnerAddress.findOne({
+        where: { store_id: storeId, status: "active" },
+        attributes: ["city"],
+        raw: true,
+      });
+      return addr?.city || null;
+    } catch {
+      return null;
     }
   },
   getappointmentbyid: async (id) => {
@@ -1135,7 +1315,7 @@ userDbController.app = {
   WHERE
     p.location IS NOT NULL AND p.status = 'active'
     AND s.status = 'active' AND s.completion_status = 'completed'
-    AND s.name LIKE CONCAT('%', :search_term, '%')
+    AND s.name LIKE CONCAT('%', :search_term, '%') ESCAPE '!'
     AND ST_X(p.location) BETWEEN :min_lng AND :max_lng
     AND ST_Y(p.location) BETWEEN :min_lat AND :max_lat
     AND ST_Distance_Sphere(
@@ -1154,7 +1334,7 @@ userDbController.app = {
         max_lat: maxLat,
         min_lng: minLng,
         max_lng: maxLng,
-        search_term: search
+        search_term: escapeLikePattern(search)
       };
 
       const result = await connection.query(sql, {
@@ -1198,7 +1378,7 @@ userDbController.app = {
   WHERE
     p.location IS NOT NULL AND p.status = 'active'
     AND s.status = 'active' AND s.completion_status = 'completed'
-    AND ss.service_name LIKE CONCAT('%', :service, '%')
+    AND ss.service_name LIKE CONCAT('%', :service, '%') ESCAPE '!'
     AND ST_X(p.location) BETWEEN :min_lng AND :max_lng
     AND ST_Y(p.location) BETWEEN :min_lat AND :max_lat
     AND ST_Distance_Sphere(
@@ -1217,7 +1397,7 @@ userDbController.app = {
         max_lat: maxLat,
         min_lng: minLng,
         max_lng: maxLng,
-        service: service
+        service: escapeLikePattern(service)
       };
 
       const result = await connection.query(sql, {
@@ -1360,15 +1540,26 @@ FROM Store S JOIN PartnerAddress a ON S.address_id = a.id WHERE S.status = 'acti
     }
   },
   addreview: async (data, id) => {
-    //////console.log("🚀 ~ addreview: ~ data:", data)
     try {
+      const numericRating = Math.min(5, Math.max(1, Math.round(Number(data.rating) || 1)));
+      const rawDesc = typeof data.description === "string" ? data.description.trim() : "";
+      const rawTags = Array.isArray(data.tags)
+        ? data.tags.map((t) => String(t).trim()).filter(Boolean)
+        : [];
+      const tagSummary = rawTags.length > 0 ? rawTags.join(" · ") : "";
+      const combinedDesc = rawDesc
+        ? (tagSummary && !rawDesc.includes(tagSummary)
+            ? `${tagSummary} — ${rawDesc}`
+            : rawDesc)
+        : tagSummary;
+
       return await userDbController.Models.Reviews.create({
         user_id: id,
-        rating: data.rating,
+        rating: numericRating,
         store_id: data.store_id,
         cretaed_at: new Date(),
         updated_at: new Date(),
-        review_description: data.description,
+        review_description: combinedDesc.slice(0, 255),
         status: "active"
       })
     } catch (error) {
@@ -1862,12 +2053,22 @@ FROM Store S JOIN PartnerAddress a ON S.address_id = a.id WHERE S.status = 'acti
   a.updated_at,
   a.amount AS total_amount,
   a.discounted_amount as discounted_amount,
+  a.gst,
+  a.platform_fee,
+  a.is_wallet,
+  a.wallet_used,
+  a.is_discounted,
+  c.code AS coupon_code,
+  a.payment_id,
+  a.refund_amount,
+  a.refund_method,
   a.status AS appointment_status,
   s.from AS slot_from,
   s.to AS slot_to,
   s.id AS slot_id,
   st.id as store_id,
   st.name,
+  st.phone AS store_phone,
   st.images,
   ad.addressLine1,
   ad.addressLine2,
@@ -1876,17 +2077,24 @@ FROM Store S JOIN PartnerAddress a ON S.address_id = a.id WHERE S.status = 'acti
   ad.zipcode,
   ad.latitude,
   ad.longitude,
-  COALESCE(ROUND(AVG(r.rating), 2), 0) AS averagerating
+  COALESCE(ROUND(AVG(r.rating), 2), 0) AS averagerating,
+  COALESCE((SELECT r2.rating FROM Reviews r2 WHERE r2.store_id = st.id AND r2.user_id = :user_id AND r2.status = 'active' ORDER BY r2.id DESC LIMIT 1), 0) AS user_rating,
+  (SELECT rr.status FROM refund_requests rr WHERE rr.appointment_id = a.id ORDER BY rr.id DESC LIMIT 1) AS refund_status,
+  (SELECT rr.reason FROM refund_requests rr WHERE rr.appointment_id = a.id ORDER BY rr.id DESC LIMIT 1) AS cancel_reason,
+  (SELECT rr.is_wallet FROM refund_requests rr WHERE rr.appointment_id = a.id ORDER BY rr.id DESC LIMIT 1) AS refund_to_wallet
   FROM appointments a
 JOIN Slots s ON a.slot_id = s.id
 JOIN Store st ON a.store_id = st.id
 JOIN PartnerAddress ad ON st.address_id = ad.id
+LEFT JOIN Coupons c ON a.discount_id = c.id
 LEFT JOIN Reviews r ON st.id = r.store_id AND r.status = 'active'
 WHERE a.user_id = :user_id
   AND ad.status = 'active'
   AND a.payment_status in ('sucssess','success')
-GROUP BY a.id, a.booking_date, a.created_at, a.updated_at, a.amount, a.discounted_amount, a.status,
-         s.from, s.to, s.id, st.id, st.name, st.images, 
+GROUP BY a.id, a.booking_date, a.created_at, a.updated_at, a.amount, a.discounted_amount,
+         a.gst, a.platform_fee, a.is_wallet, a.wallet_used, a.is_discounted, c.code,
+         a.payment_id, a.refund_amount, a.refund_method,
+         a.status, s.from, s.to, s.id, st.id, st.name, st.phone, st.images,
          ad.addressLine1, ad.addressLine2, ad.district, ad.city, ad.zipcode, ad.latitude, ad.longitude
 ORDER BY a.booking_date DESC;`;
 
@@ -1901,9 +2109,11 @@ ORDER BY a.booking_date DESC;`;
     try {
       let sql = `SELECT 
   ai.service_amount AS amount, 
+  ai.list_amount AS list_amount,
   ai.service_id AS service_id,
   s.service_name AS service_name,
   s.duration AS service_duration,
+  s.service_for AS service_for,
   ai.combo_id AS combo_id,
   c.combo AS combo_name,
   c.duration AS combo_duration,
@@ -2090,46 +2300,7 @@ WHERE S.status = 'active'
   },
   expirePendingAppointments: async () => {
     try {
-      const expired = await connection.query(
-        `
-          SELECT id, user_id, discount_id, is_discounted
-          FROM appointments
-          WHERE payment_status = 'pending'
-            AND status IN ('pending', 'booked')
-            AND created_at < NOW() - INTERVAL 5 MINUTE
-        `,
-        { type: Sequelize.QueryTypes.SELECT }
-      );
-
-      if (!expired.length) {
-        return 0;
-      }
-
-      await connection.query(
-        `
-          UPDATE appointments
-          SET status = 'cancelled',
-              payment_status = 'failed',
-              updated_at = NOW()
-          WHERE payment_status = 'pending'
-            AND status IN ('pending', 'booked')
-            AND created_at < NOW() - INTERVAL 5 MINUTE
-        `,
-        { type: Sequelize.QueryTypes.UPDATE }
-      );
-
-      for (const appointment of expired) {
-        if (appointment.is_discounted && appointment.discount_id) {
-          await userDbController.Models.UsedCoupons.destroy({
-            where: {
-              coupon_id: appointment.discount_id,
-              user_id: appointment.user_id,
-            },
-          });
-        }
-      }
-
-      return expired.length;
+      return await expirePendingAppointmentsJob();
     } catch (error) {
       console.error("expirePendingAppointments error:", error);
       throw Error.SomethingWentWrong();
@@ -2137,14 +2308,19 @@ WHERE S.status = 'active'
   },
   initiaterefund: async (get_order, data, id) => {
     try {
+      const toWallet =
+        data.refund_to === "wallet"
+          ? true
+          : data.refund_to === "original"
+            ? false
+            : Boolean(get_order.is_wallet);
       return await userDbController.Models.refund_requests.create({
         user_id: id,
         appointment_id: data.id,
         status: "pending",
         created_at: new Date(),
         reason: data.reason,
-        is_wallet: get_order.is_wallet,
-
+        is_wallet: toWallet,
       })
     } catch (error) {
       throw Error.SomethingWentWrong();
@@ -2397,9 +2573,11 @@ WHERE S.status = 'active'
       // so the home prompt does not repeat after dismiss.
       const sql = `
         SELECT a.store_id, a.id as appointment_id, a.booking_date,
+               sl.from as slot_from, sl.to as slot_to,
                s.name as store_name, s.images as store_images
         FROM appointments a
         JOIN Store s ON a.store_id = s.id
+        LEFT JOIN Slots sl ON a.slot_id = sl.id
         LEFT JOIN Reviews r ON r.store_id = a.store_id AND r.user_id = a.user_id AND r.status = 'active'
         WHERE a.user_id = :userId
           AND a.status = 'completed'
@@ -2411,6 +2589,40 @@ WHERE S.status = 'active'
         replacements: { userId },
         type: Sequelize.QueryTypes.SELECT,
       });
+
+      const itemsByAppointment = new Map();
+      if (results.length > 0) {
+        const appointmentIds = results.map((row) => row.appointment_id);
+        const itemsSql = `
+          SELECT ai.appointment_id,
+                 ai.service_id,
+                 ai.service_amount AS amount,
+                 COALESCE(ss.service_name, c.combo, 'Salon Service') AS service_name,
+                 COALESCE(ss.duration, c.duration, '00:30:00') AS service_duration,
+                 COALESCE(ss.service_for, 'unisex') AS service_for
+          FROM appointment_items ai
+          LEFT JOIN StoreServices ss ON ai.service_id = ss.id
+          LEFT JOIN Combo c ON ai.combo_id = c.id
+          WHERE ai.appointment_id IN (:appointmentIds)
+          ORDER BY ai.id ASC
+        `;
+        const itemRows = await connection.query(itemsSql, {
+          replacements: { appointmentIds },
+          type: Sequelize.QueryTypes.SELECT,
+        });
+        for (const item of itemRows) {
+          const list = itemsByAppointment.get(item.appointment_id) || [];
+          list.push({
+            service_id: item.service_id != null ? Number(item.service_id) : 0,
+            service_name: item.service_name,
+            amount: Number(item.amount ?? 0),
+            service_duration: item.service_duration,
+            service_for: item.service_for,
+          });
+          itemsByAppointment.set(item.appointment_id, list);
+        }
+      }
+
       return results.map((row) => {
         let storeImages = null;
         if (row.store_images) {
@@ -2424,12 +2636,17 @@ WHERE S.status = 'active'
             }
           }
         }
+        const items = itemsByAppointment.get(row.appointment_id) || [];
         return {
-          store_id: row.store_id,
-          appointment_id: row.appointment_id,
+          store_id: Number(row.store_id),
+          appointment_id: Number(row.appointment_id),
           booking_date: row.booking_date,
+          slot_from: row.slot_from || null,
+          slot_to: row.slot_to || null,
           store_name: row.store_name,
           store_images: storeImages,
+          service_count: items.length,
+          items,
         };
       });
     } catch (error) {
@@ -2485,189 +2702,283 @@ WHERE S.status = 'active'
     radius = 10,
     user_id = null,
     limit = 10,
-    page = 1
+    page = 1,
+    sort = 'distance',
+    minRating = null,
+    minPrice = null,
+    maxPrice = null,
+    hasOffers = false,
+    openNow = false,
+    serviceIds = []
   }) => {
-    const cacheKey = `nearby_v6_${parseFloat(latitude).toFixed(3)}_${parseFloat(longitude).toFixed(3)}_${gender||'all'}_${radius}_${limit}_${page}`;
-    const cached = await redisClient.get(cacheKey);
-    if (cached) return JSON.parse(cached);
+    const normServiceIds = Array.isArray(serviceIds)
+      ? serviceIds.map((v) => String(v).trim()).filter(Boolean).sort()
+      : [];
+    const filterKey = `${sort}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}_${openNow ? 1 : 0}_${normServiceIds.join('-')}`;
+    const cacheKey = `nearby_v9_${parseFloat(latitude).toFixed(3)}_${parseFloat(longitude).toFixed(3)}_${gender||'all'}_${radius}_${limit}_${page}_${filterKey}`;
 
-    const offset = (page - 1) * limit;
-    const earthRadiusKm = 6371;
+    // The cached value is shared by everyone near this spot: it holds no
+    // per-user data. `isFavorite` is overlaid for the caller below.
+    const shared = await cacheAside(cacheKey, 120, async () => {
+      const offset = (page - 1) * limit;
+      const earthRadiusKm = 6371;
 
-    const lat = parseFloat(latitude);
-    const lng = parseFloat(longitude);
-    const radiusKm = parseFloat(radius);
-    const radiusInMeters = radiusKm * 1000;
+      const lat = parseFloat(latitude);
+      const lng = parseFloat(longitude);
+      const radiusKm = parseFloat(radius);
+      const radiusInMeters = radiusKm * 1000;
 
-    // Latitude delta
-    const latDelta = (radiusKm / earthRadiusKm) * (180 / Math.PI);
+      // Latitude delta
+      const latDelta = (radiusKm / earthRadiusKm) * (180 / Math.PI);
 
-    // Longitude delta (adjusted by latitude)
-    const lngDelta =
-      (radiusKm / earthRadiusKm) *
-      (180 / Math.PI) /
-      Math.cos((lat * Math.PI) / 180);
+      // Longitude delta (adjusted by latitude)
+      const lngDelta =
+        (radiusKm / earthRadiusKm) *
+        (180 / Math.PI) /
+        Math.cos((lat * Math.PI) / 180);
 
-    const minLat = lat - latDelta;
-    const maxLat = lat + latDelta;
-    const minLng = lng - lngDelta;
-    const maxLng = lng + lngDelta;
+      const minLat = lat - latDelta;
+      const maxLat = lat + latDelta;
+      const minLng = lng - lngDelta;
+      const maxLng = lng + lngDelta;
 
-    const replacements = {
-      latitude: lat,
-      longitude: lng,
-      user_id,
-      minLat,
-      maxLat,
-      minLng,
-      maxLng,
-      radiusInMeters,
-      limit,
-      offset
-    };
+      const replacements = {
+        latitude: lat,
+        longitude: lng,
+        user_id,
+        minLat,
+        maxLat,
+        minLng,
+        maxLng,
+        radiusInMeters,
+        limit,
+        offset
+      };
 
-    const genderCondition = storeGenderWhereSql("S.store_type", gender);
+      const genderCondition = storeGenderWhereSql("S.store_type", gender);
 
-    const sql = `
-SELECT 
-    S.id,
-    S.name,
-    S.images,
-    S.logo,
-    S.salon_image,
-    S.is_premium,
-    S.store_type,
+      // Optional filters (Figma 06 "Filters and sorting"). Each is a no-op when unset.
+      let filterSql = "";
+      if (minRating != null && !isNaN(Number(minRating))) {
+        filterSql += " AND IFNULL(R.rating_avg, 0) >= :minRating";
+        replacements.minRating = Number(minRating);
+      }
+      if (minPrice != null && !isNaN(Number(minPrice))) {
+        filterSql += " AND SS.servicePrice >= :minPrice";
+        replacements.minPrice = Number(minPrice);
+      }
+      if (maxPrice != null && !isNaN(Number(maxPrice))) {
+        filterSql += " AND SS.servicePrice <= :maxPrice";
+        replacements.maxPrice = Number(maxPrice);
+      }
+      if (hasOffers) {
+        filterSql += " AND SS.hasOffer = 1";
+      }
+      if (openNow) {
+        filterSql += ` AND ${OPEN_NOW_EXISTS_SQL}`;
+      }
+      const filterCatIds = await resolveFilterServiceCategoryIds(normServiceIds);
+      if (filterCatIds.length > 0) {
+        filterSql += ` AND EXISTS (
+          SELECT 1 FROM StoreServices ss_sf
+          WHERE ss_sf.store_id = S.id
+            AND ss_sf.status = 'active'
+            AND ss_sf.service_category IN (:filterCatIds)
+        )`;
+        replacements.filterCatIds = filterCatIds;
+      }
+      const orderSql = {
+        rating: "rating DESC, distance ASC",
+        price_asc: "SS.servicePrice IS NULL, SS.servicePrice <= 0, SS.servicePrice ASC, distance ASC",
+        price_desc: "SS.servicePrice IS NULL, SS.servicePrice <= 0, SS.servicePrice DESC, distance ASC",
+        earliest_slot: "SL.nextSlotToday IS NULL, SL.nextSlotToday ASC, SL.nextSlotTomorrow IS NULL, SL.nextSlotTomorrow ASC, distance ASC",
+        distance: "distance ASC",
+      }[sort] || "distance ASC";
 
-    PA.latitude,
-    PA.longitude,
+      const sql = `
+  SELECT 
+      S.id,
+      S.name,
+      S.images,
+      S.logo,
+      S.salon_image,
+      S.is_premium,
+      S.store_type,
+      S.services_provided_for,
 
-    ST_Distance_Sphere(
-        PA.location,
-        POINT(:longitude, :latitude)
-    ) / 1000 AS distance,
+      PA.latitude,
+      PA.longitude,
 
-    IFNULL(R.rating_avg, 0) AS rating,
-    IFNULL(R.review_count, 0) AS reviewCount,
+      ST_Distance_Sphere(
+          PA.location,
+          POINT(:longitude, :latitude)
+      ) / 1000 AS distance,
 
-    SS.servicePrice,
-    SS.serviceName,
-    SS.categories,
-    SS.servicesList,
+      IFNULL(R.rating_avg, 0) AS rating,
+      IFNULL(R.review_count, 0) AS reviewCount,
 
-    L.languageCodes,
+      SS.servicePrice,
+      SS.serviceName,
+      SS.categories,
+      SS.servicesList,
 
-    PA.addressLine1,
-    PA.addressLine2,
-    PA.district,
-    PA.city,
-    PA.area,
-    PA.zipcode,
+      L.languageCodes,
 
-    IF(F.store_id IS NULL, 0, 1) AS isFavorite
+      PA.addressLine1,
+      PA.addressLine2,
+      PA.district,
+      PA.city,
+      PA.area,
+      PA.zipcode,
 
-FROM Store S
+      SL.nextSlotToday,
+      SL.nextSlotTomorrow,
+      ${OPEN_NOW_EXISTS_SQL} AS isOpen,
 
-JOIN PartnerAddress PA 
-    ON PA.store_id = S.id
-    AND PA.status = 'active'
+      0 AS isFavorite
 
-LEFT JOIN (
-    SELECT store_id, AVG(rating) AS rating_avg, COUNT(id) AS review_count 
-    FROM Reviews WHERE status = 'active' GROUP BY store_id
-) R ON R.store_id = S.id
+  FROM Store S
 
-LEFT JOIN (
-    SELECT ss.store_id, 
-           COALESCE(
-             MIN(CASE WHEN ss.important = 1 THEN ss.discounted_amount END),
-             MIN(ss.discounted_amount)
-           ) AS servicePrice, 
-           COALESCE(
-             SUBSTRING_INDEX(
-               GROUP_CONCAT(
-                 CASE WHEN ss.important = 1 THEN ss.service_name END
-                 ORDER BY ss.discounted_amount ASC SEPARATOR '||'
-               ), '||', 1
-             ),
-             SUBSTRING_INDEX(
-               GROUP_CONCAT(
-                 ss.service_name
-                 ORDER BY ss.discounted_amount ASC SEPARATOR '||'
-               ), '||', 1
-             )
-           ) AS serviceName,
-           GROUP_CONCAT(DISTINCT sc.name) AS categories,
-           CONCAT(
-             '[',
-             GROUP_CONCAT(
-               JSON_OBJECT(
-                 'name', ss.service_name,
-                 'price', ss.amount,
-                 'discountedPrice', ss.discounted_amount,
-                 'important', ss.important
+  JOIN PartnerAddress PA 
+      ON PA.store_id = S.id
+      AND PA.status = 'active'
+
+  LEFT JOIN (
+      SELECT store_id, AVG(rating) AS rating_avg, COUNT(id) AS review_count 
+      FROM Reviews WHERE status = 'active' GROUP BY store_id
+  ) R ON R.store_id = S.id
+
+  LEFT JOIN (
+      SELECT ss.store_id, 
+             COALESCE(
+               MIN(CASE WHEN ss.important = 1 THEN ss.discounted_amount END),
+               MIN(ss.discounted_amount)
+             ) AS servicePrice, 
+             COALESCE(
+               SUBSTRING_INDEX(
+                 GROUP_CONCAT(
+                   CASE WHEN ss.important = 1 THEN ss.service_name END
+                   ORDER BY ss.discounted_amount ASC SEPARATOR '||'
+                 ), '||', 1
+               ),
+               SUBSTRING_INDEX(
+                 GROUP_CONCAT(
+                   ss.service_name
+                   ORDER BY ss.discounted_amount ASC SEPARATOR '||'
+                 ), '||', 1
                )
-               ORDER BY ss.important DESC, ss.priority DESC, ss.discounted_amount ASC
-             ),
-             ']'
-           ) AS servicesList
-    FROM StoreServices ss
-    LEFT JOIN Servicecategory sc ON sc.id = ss.service_category
-    WHERE ss.status = 'active'
-    GROUP BY ss.store_id
-) SS ON SS.store_id = S.id
+             ) AS serviceName,
+             GROUP_CONCAT(DISTINCT sc.name) AS categories,
+             MAX(ss.amount > ss.discounted_amount) AS hasOffer,
+             CONCAT(
+               '[',
+               GROUP_CONCAT(
+                 JSON_OBJECT(
+                   'name', ss.service_name,
+                   'price', ss.amount,
+                   'discountedPrice', ss.discounted_amount,
+                   'fakePrice', ss.fake_price,
+                   'important', ss.important,
+                   'tierDiscounts', ss.tier_discounts,
+                   'serviceCategory', ss.service_category
+                 )
+                 ORDER BY ss.important DESC, ss.priority DESC, ss.discounted_amount ASC
+               ),
+               ']'
+             ) AS servicesList
+      FROM StoreServices ss
+      LEFT JOIN Servicecategory sc ON sc.id = ss.service_category
+      WHERE ss.status = 'active'
+      GROUP BY ss.store_id
+  ) SS ON SS.store_id = S.id
 
-LEFT JOIN (
-    SELECT sl.store_id, GROUP_CONCAT(DISTINCT l.code) AS languageCodes
-    FROM StoreLanguages sl
-    JOIN Languages l ON l.id = sl.language_id AND l.status = 'active'
-    GROUP BY sl.store_id
-) L ON L.store_id = S.id
+  LEFT JOIN (
+      SELECT sl.store_id, GROUP_CONCAT(DISTINCT l.code) AS languageCodes
+      FROM StoreLanguages sl
+      JOIN Languages l ON l.id = sl.language_id AND l.status = 'active'
+      GROUP BY sl.store_id
+  ) L ON L.store_id = S.id
 
-LEFT JOIN Favourites F
-    ON F.store_id = S.id
-    AND F.user_id = :user_id
-    AND F.status = 'active'
+  ${NEXT_SLOT_JOIN_SQL}
 
-WHERE 
-    S.status = 'active'
-    AND S.completion_status = 'completed'
-    ${genderCondition}
+  WHERE 
+      S.status = 'active'
+      AND S.completion_status = 'completed'
+      ${genderCondition}
+      ${filterSql}
 
-    -- 1️⃣ Bounding box filter (fast)
-    AND PA.latitude BETWEEN :minLat AND :maxLat
-    AND PA.longitude BETWEEN :minLng AND :maxLng
+      -- 1️⃣ Bounding box filter (fast)
+      AND PA.latitude BETWEEN :minLat AND :maxLat
+      AND PA.longitude BETWEEN :minLng AND :maxLng
 
-    -- 2️⃣ Exact geo filter (precise)
-    AND ST_Distance_Sphere(
-        PA.location,
-        POINT(:longitude, :latitude)
-    ) <= :radiusInMeters
+      -- 2️⃣ Exact geo filter (precise)
+      AND ST_Distance_Sphere(
+          PA.location,
+          POINT(:longitude, :latitude)
+      ) <= :radiusInMeters
 
-ORDER BY distance ASC
+      -- 3️⃣ One row per salon: a salon with several active addresses is listed once, at its
+      --    nearest address (ties broken by the lowest address id).
+      AND NOT EXISTS (
+          SELECT 1 FROM PartnerAddress PA2
+          WHERE PA2.store_id = PA.store_id
+            AND PA2.status = 'active'
+            AND PA2.id <> PA.id
+            AND PA2.latitude BETWEEN :minLat AND :maxLat
+            AND PA2.longitude BETWEEN :minLng AND :maxLng
+            AND ST_Distance_Sphere(PA2.location, POINT(:longitude, :latitude)) <= :radiusInMeters
+            AND (
+                ST_Distance_Sphere(PA2.location, POINT(:longitude, :latitude))
+                    < ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude))
+                OR (
+                    ST_Distance_Sphere(PA2.location, POINT(:longitude, :latitude))
+                        = ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude))
+                    AND PA2.id < PA.id
+                )
+            )
+      )
 
-LIMIT :limit OFFSET :offset
-`;
+  ORDER BY ${orderSql}
 
-    const countSql = `
-SELECT COUNT(DISTINCT S.id) as total
-FROM Store S
-JOIN PartnerAddress PA ON PA.store_id = S.id AND PA.status = 'active'
-WHERE S.status = 'active'
-AND S.completion_status = 'completed'
-${genderCondition}
-AND PA.latitude BETWEEN :minLat AND :maxLat
-AND PA.longitude BETWEEN :minLng AND :maxLng
-AND ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude)) <= :radiusInMeters
-`;
+  LIMIT :limit OFFSET :offset
+  `;
 
-    const [stores, totalResult] = await Promise.all([
-      connection.query(sql, { replacements, type: Sequelize.QueryTypes.SELECT }),
-      connection.query(countSql, { replacements, type: Sequelize.QueryTypes.SELECT })
-    ]);
+      const countSql = `
+  SELECT COUNT(DISTINCT S.id) as total
+  FROM Store S
+  JOIN PartnerAddress PA ON PA.store_id = S.id AND PA.status = 'active'
+  LEFT JOIN (
+      SELECT store_id, AVG(rating) AS rating_avg FROM Reviews WHERE status = 'active' GROUP BY store_id
+  ) R ON R.store_id = S.id
+  LEFT JOIN (
+      SELECT ss.store_id,
+             COALESCE(
+               MIN(CASE WHEN ss.important = 1 THEN ss.discounted_amount END),
+               MIN(ss.discounted_amount)
+             ) AS servicePrice,
+             MAX(ss.amount > ss.discounted_amount) AS hasOffer
+      FROM StoreServices ss
+      WHERE ss.status = 'active'
+      GROUP BY ss.store_id
+  ) SS ON SS.store_id = S.id
+  WHERE S.status = 'active'
+  AND S.completion_status = 'completed'
+  ${genderCondition}
+  ${filterSql}
+  AND PA.latitude BETWEEN :minLat AND :maxLat
+  AND PA.longitude BETWEEN :minLng AND :maxLng
+  AND ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude)) <= :radiusInMeters
+  `;
 
-    const result = { rawData: stores, totalRecords: totalResult[0]?.total || 0 };
-    await redisClient.setEx(cacheKey, 120, JSON.stringify(result));
-    return result;
+      const [stores, totalResult] = await Promise.all([
+        runRead(sql, { replacements, type: Sequelize.QueryTypes.SELECT }),
+        runRead(countSql, { replacements, type: Sequelize.QueryTypes.SELECT })
+      ]);
+
+      return { rawData: stores, totalRecords: totalResult[0]?.total || 0 };
+    });
+
+    return { ...shared, rawData: await overlayFavourites(shared.rawData, user_id) };
   },
   getAllSalons: async ({
     page = 1,
@@ -2677,192 +2988,341 @@ AND ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude)) <= :radiusInMe
     lat,
     lng,
     search,
-    userId = null
+    userId = null,
+    sort = null,
+    minRating = null,
+    minPrice = null,
+    maxPrice = null,
+    hasOffers = false,
+    maxDistance = null,
+    openNow = false,
+    serviceIds = []
   }) => {
-    const cacheKey = `salons_v8_${page}_${limit}_${gender||''}_${category||''}_${search||''}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
-    const cached = await redisClient.get(cacheKey);
-    if (cached) return JSON.parse(cached);
+    const normServiceIds = Array.isArray(serviceIds)
+      ? serviceIds.map((v) => String(v).trim()).filter(Boolean).sort()
+      : [];
+    const filterKey = `${sort ?? ''}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}_${maxDistance ?? ''}_${openNow ? 1 : 0}_${normServiceIds.join('-')}`;
+    const cacheKey = `salons_v16_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
 
-    const offset = (page - 1) * limit;
+    // Shared cache without per-user data (see getNearbyStoresv2). Free-text
+    // search keys are unbounded, so they bypass the cache instead of filling Redis.
+    const shared = await cacheAside(cacheKey, 120, async () => {
+      const offset = (page - 1) * limit;
 
-    const replacements = { limit, offset, userId };
+      const replacements = { limit, offset, userId };
 
-    const conditions = ["S.status = 'active'", "S.completion_status = 'completed'"];
+      const conditions = ["S.status = 'active'", "S.completion_status = 'completed'"];
 
-    const genderCondition = storeGenderCondition("S.store_type", gender);
-    if (genderCondition) {
-      conditions.push(genderCondition);
-    }
-
-    // ✅ Search filter
-    if (search) {
-      conditions.push(`
-      (S.name LIKE :search OR S.id IN (
-        SELECT store_id FROM StoreServices 
-        WHERE service_name LIKE :search AND status = 'active'
-      ))
-    `);
-      replacements.search = `%${search}%`;
-    }
-
-    // ✅ Category filter
-    if (category) {
-      conditions.push(`EXISTS (
-        SELECT 1 FROM StoreServices ss_filter 
-        WHERE ss_filter.store_id = S.id 
-          AND ss_filter.service_category = :category 
-          AND ss_filter.status = 'active'
-      )`);
-      replacements.category = category;
-    }
-
-    // ✅ ALWAYS JOIN address (important)
-    let addressJoin = `
-    LEFT JOIN PartnerAddress PA 
-    ON PA.store_id = S.id AND PA.status = 'active'
-  `;
-
-    let distanceSelect = 'NULL AS distance';
-
-    // ✅ GEO LOGIC (NO FILTER — ONLY SORTING)
-    if (lat && lng) {
-      replacements.latitude = lat;
-      replacements.longitude = lng;
-
-      distanceSelect = `
-      ST_Distance_Sphere(
-        PA.location,
-        POINT(:longitude, :latitude)
-      ) / 1000 AS distance
-    `;
-    }
-
-    const whereClause = `WHERE ${conditions.join(" AND ")}`;
-
-    const sql = `
-  SELECT 
-    S.id,
-    S.name,
-    S.images,
-    S.logo,
-    S.salon_image,
-    S.is_premium,
-    S.store_type,
-
-    IFNULL(R.rating_avg, 0) AS rating,
-    IFNULL(R.review_count, 0) AS reviewCount,
-
-    SS.servicePrice,
-    SS.serviceName,
-    SS.categories,
-    SS.servicesList,
-
-    L.languageCodes,
-
-    IF(F.store_id IS NULL, 0, 1) AS isFavorite,
-
-    PA.latitude,
-    PA.longitude,
-    PA.addressLine1,
-    PA.city,
-    PA.area,
-
-    ${distanceSelect}
-
-  FROM Store S
-
-  ${addressJoin}
-
-  LEFT JOIN (
-    SELECT store_id, AVG(rating) AS rating_avg, COUNT(id) AS review_count 
-    FROM Reviews WHERE status = 'active' GROUP BY store_id
-  ) R ON R.store_id = S.id
-
-  LEFT JOIN (
-    SELECT ss.store_id, 
-           COALESCE(
-             MIN(CASE WHEN ss.important = 1 THEN ss.discounted_amount END),
-             MIN(ss.discounted_amount)
-           ) AS servicePrice, 
-           COALESCE(
-             SUBSTRING_INDEX(
-               GROUP_CONCAT(
-                 CASE WHEN ss.important = 1 THEN ss.service_name END
-                 ORDER BY ss.discounted_amount ASC SEPARATOR '||'
-               ), '||', 1
-             ),
-             SUBSTRING_INDEX(
-               GROUP_CONCAT(
-                 ss.service_name
-                 ORDER BY ss.discounted_amount ASC SEPARATOR '||'
-               ), '||', 1
-             )
-           ) AS serviceName,
-           GROUP_CONCAT(DISTINCT sc.name) AS categories,
-           CONCAT(
-             '[',
-             GROUP_CONCAT(
-               JSON_OBJECT(
-                 'name', ss.service_name,
-                 'price', ss.amount,
-                 'discountedPrice', ss.discounted_amount,
-                 'important', ss.important
-               )
-               ORDER BY ss.important DESC, ss.priority DESC, ss.discounted_amount ASC
-             ),
-             ']'
-           ) AS servicesList
-    FROM StoreServices ss
-    LEFT JOIN Servicecategory sc ON sc.id = ss.service_category
-    WHERE ss.status = 'active'
-    GROUP BY ss.store_id
-  ) SS ON SS.store_id = S.id
-
-  LEFT JOIN (
-    SELECT sl.store_id, GROUP_CONCAT(DISTINCT l.code) AS languageCodes
-    FROM StoreLanguages sl
-    JOIN Languages l ON l.id = sl.language_id AND l.status = 'active'
-    GROUP BY sl.store_id
-  ) L ON L.store_id = S.id
-
-  LEFT JOIN Favourites F 
-    ON F.store_id = S.id 
-    AND F.user_id = :userId 
-    AND F.status = 'active'
-
-  ${whereClause}
-
-  ORDER BY ${lat && lng
-        ? 'distance IS NULL, distance ASC'
-        : 'S.id DESC'
+      const genderCondition = storeGenderCondition("S.store_type", gender);
+      if (genderCondition) {
+        conditions.push(genderCondition);
       }
 
-  LIMIT :limit OFFSET :offset
-  `;
+      // ✅ Search filter (supports salon name, area, city, service name, and "saloon" typo)
+      const searchTokens = tokenizeSearchTerms(search);
+      if (searchTokens.length > 0) {
+        // Every word must be found, and the service words in the SAME service:
+        // "hair spa" used to match a salon with a "Hair Piece" and, separately,
+        // a "SPA MANICURE". A word may also be found in the salon name, area or city.
+        const tokenCond = (tok, withService) => {
+          const param = `searchTok_${tok}`;
+          return `(
+            S.name LIKE :${param} ESCAPE '!'
+            OR PA.area LIKE :${param} ESCAPE '!'
+            OR PA.city LIKE :${param} ESCAPE '!'
+            ${withService ? `OR ssm.service_name LIKE :${param} ESCAPE '!'` : ""}
+          )`;
+        };
+        searchTokens.forEach((tok, idx) => {
+          replacements[`searchTok_${idx}`] = `%${escapeLikePattern(tok)}%`;
+        });
+        const idxs = searchTokens.map((_, idx) => idx);
+        conditions.push(`(
+          (${idxs.map((i) => tokenCond(i, false)).join(" AND ")})
+          OR EXISTS (
+            SELECT 1 FROM StoreServices ssm
+            WHERE ssm.store_id = S.id AND ssm.status = 'active'
+              AND ${idxs.map((i) => tokenCond(i, true)).join(" AND ")}
+          )
+        )`);
+      }
 
-    const countQuery = `
-  SELECT COUNT(DISTINCT S.id) AS total
-  FROM Store S
+      // ✅ Category filter ('all' means unfiltered; resolves home `category` IDs to `Servicecategory` IDs)
+      const resolvedCatIds = await resolveServiceCategoryIds(category);
+      if (resolvedCatIds.length > 0) {
+        conditions.push(`EXISTS (
+          SELECT 1 FROM StoreServices ss_filter 
+          WHERE ss_filter.store_id = S.id 
+            AND ss_filter.service_category IN (:categoryIds)
+            AND ss_filter.status = 'active'
+        )`);
+        replacements.categoryIds = resolvedCatIds;
+      }
 
-  ${addressJoin}
+      // ✅ ALWAYS JOIN address (important), deduplicating multi-branch stores
+      let addressJoin = `
+      LEFT JOIN PartnerAddress PA 
+      ON PA.store_id = S.id AND PA.status = 'active'
+    `;
 
-  ${whereClause}
-  `;
+      if (lat && lng) {
+        conditions.push(`(
+          PA.id IS NULL OR NOT EXISTS (
+            SELECT 1 FROM PartnerAddress PA2
+            WHERE PA2.store_id = PA.store_id
+              AND PA2.status = 'active'
+              AND PA2.id <> PA.id
+              AND (
+                ST_Distance_Sphere(PA2.location, POINT(:longitude, :latitude))
+                  < ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude))
+                OR (
+                  ST_Distance_Sphere(PA2.location, POINT(:longitude, :latitude))
+                    = ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude))
+                  AND PA2.id < PA.id
+                )
+              )
+          )
+        )`);
+      } else {
+        conditions.push(`(
+          PA.id IS NULL OR NOT EXISTS (
+            SELECT 1 FROM PartnerAddress PA2
+            WHERE PA2.store_id = PA.store_id
+              AND PA2.status = 'active'
+              AND PA2.id < PA.id
+          )
+        )`);
+      }
 
-    const [stores, totalResult] = await Promise.all([
-      connection.query(sql, {
-        replacements,
-        type: Sequelize.QueryTypes.SELECT
-      }),
-      connection.query(countQuery, {
-        replacements,
-        type: Sequelize.QueryTypes.SELECT
-      })
-    ]);
+      let distanceSelect = 'NULL AS distance';
 
-    const result = { rawData: stores, totalRecords: totalResult[0].total };
-    await redisClient.setEx(cacheKey, 120, JSON.stringify(result));
-    return result;
+      // ✅ GEO LOGIC (NO FILTER — ONLY SORTING)
+      if (lat && lng) {
+        replacements.latitude = lat;
+        replacements.longitude = lng;
+
+        distanceSelect = `
+        ST_Distance_Sphere(
+          PA.location,
+          POINT(:longitude, :latitude)
+        ) / 1000 AS distance
+      `;
+      }
+
+      if (minRating != null && !isNaN(Number(minRating))) {
+        conditions.push("IFNULL(R.rating_avg, 0) >= :minRating");
+        replacements.minRating = Number(minRating);
+      }
+      if (minPrice != null && !isNaN(Number(minPrice))) {
+        conditions.push("SS.servicePrice >= :minPrice");
+        replacements.minPrice = Number(minPrice);
+      }
+      if (maxPrice != null && !isNaN(Number(maxPrice))) {
+        conditions.push("SS.servicePrice <= :maxPrice");
+        replacements.maxPrice = Number(maxPrice);
+      }
+      if (hasOffers) {
+        conditions.push("SS.hasOffer = 1");
+      }
+      // Radius filter needs a reference point; ignored without lat/lng.
+      if (maxDistance != null && !isNaN(Number(maxDistance)) && lat && lng) {
+        conditions.push("ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude)) / 1000 <= :maxDistance");
+        replacements.maxDistance = Number(maxDistance);
+      }
+      if (openNow) {
+        conditions.push(OPEN_NOW_EXISTS_SQL);
+      }
+      const filterCatIds = await resolveFilterServiceCategoryIds(normServiceIds);
+      if (filterCatIds.length > 0) {
+        conditions.push(`EXISTS (
+          SELECT 1 FROM StoreServices ss_sf
+          WHERE ss_sf.store_id = S.id
+            AND ss_sf.status = 'active'
+            AND ss_sf.service_category IN (:filterCatIds)
+        )`);
+        replacements.filterCatIds = filterCatIds;
+      }
+      const hasListFilters = conditions.some((c) => /R\.rating_avg|SS\.|Slots/.test(c));
+
+      const whereClause = `WHERE ${conditions.join(" AND ")}`;
+      const distanceOrder = lat && lng ? 'distance IS NULL, distance ASC' : 'S.id DESC';
+      const orderSql = {
+        rating: `rating DESC, ${distanceOrder}`,
+        price_asc: `SS.servicePrice IS NULL, SS.servicePrice <= 0, SS.servicePrice ASC, ${distanceOrder}`,
+        price_desc: `SS.servicePrice IS NULL, SS.servicePrice <= 0, SS.servicePrice DESC, ${distanceOrder}`,
+        earliest_slot: `SL.nextSlotToday IS NULL, SL.nextSlotToday ASC, SL.nextSlotTomorrow IS NULL, SL.nextSlotTomorrow ASC, ${distanceOrder}`,
+        distance: distanceOrder,
+      }[sort] || distanceOrder;
+
+      const ratingJoin = `
+    LEFT JOIN (
+      SELECT store_id, AVG(rating) AS rating_avg, COUNT(id) AS review_count 
+      FROM Reviews WHERE status = 'active' GROUP BY store_id
+    ) R ON R.store_id = S.id
+    `;
+      const searchServiceCond = searchTokens.length > 0
+        ? `(${searchTokens.map((_, idx) => `ss.service_name LIKE :searchTok_${idx} ESCAPE '!'`).join(" AND ")})`
+        : "";
+      const categoryServiceCond = resolvedCatIds.length > 0
+        ? "ss.service_category IN (:categoryIds)"
+        : "";
+      const activeMatchCond = searchServiceCond && categoryServiceCond
+        ? `(${searchServiceCond} AND ${categoryServiceCond})`
+        : (searchServiceCond || categoryServiceCond);
+      const matchedExpr = activeMatchCond ? `CASE WHEN ${activeMatchCond} THEN 1 ELSE 0 END` : "0";
+      const matchedNameExpr = activeMatchCond
+        ? `SUBSTRING_INDEX(GROUP_CONCAT(CASE WHEN ${activeMatchCond} THEN ss.service_name END ORDER BY ss.discounted_amount ASC SEPARATOR '||'), '||', 1),`
+        : "";
+      const matchedPriceExpr = activeMatchCond
+        ? `MIN(CASE WHEN ${activeMatchCond} THEN ss.discounted_amount END),`
+        : "";
+      const servicesOrder = activeMatchCond
+        ? `${matchedExpr} DESC, ss.discounted_amount ASC, ss.important DESC, ss.priority DESC`
+        : `ss.important DESC, ss.priority DESC, ss.discounted_amount ASC`;
+
+      const servicesJoin = `
+    LEFT JOIN (
+      SELECT ss.store_id, 
+             COALESCE(
+               ${matchedPriceExpr}
+               MIN(CASE WHEN ss.important = 1 THEN ss.discounted_amount END),
+               MIN(ss.discounted_amount)
+             ) AS servicePrice, 
+             COALESCE(
+               ${matchedNameExpr}
+               SUBSTRING_INDEX(
+                 GROUP_CONCAT(
+                   CASE WHEN ss.important = 1 THEN ss.service_name END
+                   ORDER BY ss.discounted_amount ASC SEPARATOR '||'
+                 ), '||', 1
+               ),
+               SUBSTRING_INDEX(
+                 GROUP_CONCAT(
+                   ss.service_name
+                   ORDER BY ss.discounted_amount ASC SEPARATOR '||'
+                 ), '||', 1
+               )
+             ) AS serviceName,
+             GROUP_CONCAT(DISTINCT sc.name) AS categories,
+             CONCAT(
+               '[',
+               GROUP_CONCAT(
+                 JSON_OBJECT(
+                   'id', ss.id,
+                   'name', ss.service_name,
+                   'price', ss.amount,
+                   'discountedPrice', ss.discounted_amount,
+                   'fakePrice', ss.fake_price,
+                   'duration', ss.duration,
+                   'serviceFor', ss.service_for,
+                   'important', ss.important,
+                   'matched', ${matchedExpr},
+                   'tierDiscounts', ss.tier_discounts,
+                   'serviceCategory', ss.service_category,
+                   'categoryName', sc.name,
+                   'categoryImage', CASE
+                     WHEN COALESCE(NULLIF(ss.image, ''), sc.imageKey) LIKE 'http%' THEN COALESCE(NULLIF(ss.image, ''), sc.imageKey)
+                     WHEN COALESCE(NULLIF(ss.image, ''), sc.imageKey) IS NOT NULL AND COALESCE(NULLIF(ss.image, ''), sc.imageKey) != '' THEN CONCAT('https://storage.googleapis.com/gloup-images/', TRIM(LEADING '/' FROM COALESCE(NULLIF(ss.image, ''), sc.imageKey)))
+                     ELSE NULL
+                   END
+                 )
+                 ORDER BY ${servicesOrder}
+               ),
+               ']'
+             ) AS servicesList,
+             MAX(ss.amount > ss.discounted_amount) AS hasOffer
+      FROM StoreServices ss
+      LEFT JOIN Servicecategory sc ON sc.id = ss.service_category
+      WHERE ss.status = 'active'
+      GROUP BY ss.store_id
+    ) SS ON SS.store_id = S.id
+    `;
+
+      const sql = `
+    SELECT 
+      S.id,
+      S.name,
+      S.images,
+      S.logo,
+      S.salon_image,
+      S.is_premium,
+      S.store_type,
+      S.services_provided_for,
+
+      IFNULL(R.rating_avg, 0) AS rating,
+      IFNULL(R.review_count, 0) AS reviewCount,
+
+      SS.servicePrice,
+      SS.serviceName,
+      SS.categories,
+      SS.servicesList,
+
+      L.languageCodes,
+
+      SL.nextSlotToday,
+      SL.nextSlotTomorrow,
+      ${OPEN_NOW_EXISTS_SQL} AS isOpen,
+
+      0 AS isFavorite,
+
+      PA.latitude,
+      PA.longitude,
+      PA.addressLine1,
+      PA.city,
+      PA.area,
+
+      ${distanceSelect}
+
+    FROM Store S
+
+    ${addressJoin}
+
+    ${ratingJoin}
+
+    ${servicesJoin}
+
+    LEFT JOIN (
+      SELECT sl.store_id, GROUP_CONCAT(DISTINCT l.code) AS languageCodes
+      FROM StoreLanguages sl
+      JOIN Languages l ON l.id = sl.language_id AND l.status = 'active'
+      GROUP BY sl.store_id
+    ) L ON L.store_id = S.id
+
+    ${NEXT_SLOT_JOIN_SQL}
+
+    ${whereClause}
+
+    ORDER BY ${orderSql}
+
+    LIMIT :limit OFFSET :offset
+    `;
+
+      const countQuery = `
+    SELECT COUNT(DISTINCT S.id) AS total
+    FROM Store S
+
+    ${addressJoin}
+
+    ${hasListFilters ? ratingJoin + servicesJoin : ''}
+
+    ${whereClause}
+    `;
+
+      const [stores, totalResult] = await Promise.all([
+        runRead(sql, {
+          replacements,
+          type: Sequelize.QueryTypes.SELECT
+        }),
+        runRead(countQuery, {
+          replacements,
+          type: Sequelize.QueryTypes.SELECT
+        })
+      ]);
+
+      return { rawData: stores, totalRecords: totalResult[0].total };
+    }, { bypass: Boolean(search) });
+
+    return { ...shared, rawData: await overlayFavourites(shared.rawData, userId) };
   },
   // getTopSalons: async ({ limit, page, gender, userId, lat, lng }) => {
   //   const offset = (page - 1) * limit;
@@ -3362,8 +3822,22 @@ END AS distance
       }
     );
   },
-  getUserFavourites: async (userId) => {
+  getUserFavourites: async (userId, { lat = null, lng = null } = {}) => {
+    const hasCoords = lat != null && lng != null && !isNaN(Number(lat)) && !isNaN(Number(lng));
+    const replacements = { userId };
+    let favDistanceSelect = "NULL AS distance";
+    if (hasCoords) {
+      replacements.latitude = Number(lat);
+      replacements.longitude = Number(lng);
+      favDistanceSelect = `
+        ST_Distance_Sphere(
+          PA.location,
+          POINT(:longitude, :latitude)
+        ) / 1000 AS distance`;
+    }
 
+    // Aggregates are pre-grouped per store so joins cannot multiply rows
+    // (the old flat join skewed the rating average).
     return await connection.query(
       `
     SELECT 
@@ -3374,43 +3848,97 @@ END AS distance
       S.salon_image,
       S.is_premium,
       S.store_type,
-      
-      IFNULL(AVG(R.rating), 0) AS rating,
-      COUNT(DISTINCT R.id) AS reviewCount,
-      
-      MIN(SS.discounted_amount) AS servicePrice,
-      MIN(SS.service_name) AS serviceName,
-      
-      GROUP_CONCAT(DISTINCT SC.name) AS categories,
-      GROUP_CONCAT(DISTINCT L.code) AS languageCodes,
-      
+      S.services_provided_for,
+
+      IFNULL(R.rating_avg, 0) AS rating,
+      IFNULL(R.review_count, 0) AS reviewCount,
+
+      SS.servicePrice,
+      SS.serviceName,
+      SS.categories,
+      SS.servicesList,
+
+      L.languageCodes,
+
       PA.addressLine1,
       PA.area,
       PA.city,
       PA.zipcode,
       PA.latitude,
       PA.longitude,
-      
+      ${favDistanceSelect},
+
+      SL.nextSlotToday,
+      SL.nextSlotTomorrow,
+      ${OPEN_NOW_EXISTS_SQL} AS isOpen,
+
       1 AS isFavorite
-      
+
     FROM Favourites F
     INNER JOIN Store S ON S.id = F.store_id
     LEFT JOIN PartnerAddress PA ON PA.store_id = S.id AND PA.status = 'active'
-    LEFT JOIN Reviews R ON R.store_id = S.id AND R.status = 'active'
-    LEFT JOIN StoreServices SS ON SS.store_id = S.id AND SS.status = 'active'
-    LEFT JOIN Servicecategory SC ON SC.id = SS.service_category
-    LEFT JOIN StoreLanguages SL ON SL.store_id = S.id
-    LEFT JOIN Languages L ON L.id = SL.language_id AND L.status = 'active'
-    
+    ${NEXT_SLOT_JOIN_SQL}
+
+    LEFT JOIN (
+      SELECT store_id, AVG(rating) AS rating_avg, COUNT(id) AS review_count
+      FROM Reviews WHERE status = 'active' GROUP BY store_id
+    ) R ON R.store_id = S.id
+
+    LEFT JOIN (
+      SELECT ss.store_id,
+             COALESCE(
+               MIN(CASE WHEN ss.important = 1 THEN ss.discounted_amount END),
+               MIN(ss.discounted_amount)
+             ) AS servicePrice,
+             COALESCE(
+               SUBSTRING_INDEX(
+                 GROUP_CONCAT(
+                   CASE WHEN ss.important = 1 THEN ss.service_name END
+                   ORDER BY ss.discounted_amount ASC SEPARATOR '||'
+                 ), '||', 1
+               ),
+               SUBSTRING_INDEX(
+                 GROUP_CONCAT(
+                   ss.service_name
+                   ORDER BY ss.discounted_amount ASC SEPARATOR '||'
+                 ), '||', 1
+               )
+             ) AS serviceName,
+             GROUP_CONCAT(DISTINCT sc.name) AS categories,
+             CONCAT(
+               '[',
+               GROUP_CONCAT(
+                 JSON_OBJECT(
+                   'name', ss.service_name,
+                   'price', ss.amount,
+                   'discountedPrice', ss.discounted_amount,
+                   'important', ss.important
+                 )
+                 ORDER BY ss.important DESC, ss.priority DESC, ss.discounted_amount ASC
+               ),
+               ']'
+             ) AS servicesList
+      FROM StoreServices ss
+      LEFT JOIN Servicecategory sc ON sc.id = ss.service_category
+      WHERE ss.status = 'active'
+      GROUP BY ss.store_id
+    ) SS ON SS.store_id = S.id
+
+    LEFT JOIN (
+      SELECT sl.store_id, GROUP_CONCAT(DISTINCT l.code) AS languageCodes
+      FROM StoreLanguages sl
+      JOIN Languages l ON l.id = sl.language_id AND l.status = 'active'
+      GROUP BY sl.store_id
+    ) L ON L.store_id = S.id
+
     WHERE F.user_id = :userId
       AND F.status = 'active'
       AND S.status = 'active'
-      
-    GROUP BY S.id, PA.id
+
     ORDER BY S.id DESC
     `,
       {
-        replacements: { userId },
+        replacements,
         type: Sequelize.QueryTypes.SELECT
       }
     );
@@ -3479,19 +4007,22 @@ END AS distance
           S.duration,
           S.status,
           S.priority,
+          S.important,
           S.service_for,
           S.service_category,
           C.name AS category_name,
+          -- the service's own picture wins; otherwise its category picture
+          COALESCE(NULLIF(S.image, ''), C.imageKey) AS category_image,
 
-          -- Popular status
+          -- Popular status (only curated important/featured services, not every priority > 0)
           CASE
-              WHEN S.priority > 0 THEN true
+              WHEN S.important = 1 THEN true
               ELSE false
           END AS is_popular,
 
           -- Popular rank
           CASE
-              WHEN S.priority > 0 THEN S.priority
+              WHEN S.important = 1 OR S.priority > 0 THEN S.priority
               ELSE null
           END AS popular_rank
 
@@ -3605,10 +4136,12 @@ END AS distance
       customOrder = `
         CASE
           WHEN ranked.search_category = 'Hair cut -M' THEN 1
-          WHEN ranked.search_category = 'Shave -M' THEN 2
-          WHEN ranked.search_category = 'Trim -M' THEN 3
-          WHEN ranked.search_category = 'De-tan -M' THEN 4
-          WHEN ranked.search_category = 'Bleach -M' THEN 5
+          WHEN ranked.search_category = 'Head massage -M' THEN 2
+          WHEN ranked.search_category = 'Cleanup -M' THEN 3
+          WHEN ranked.search_category = 'Shave -M' THEN 4
+          WHEN ranked.search_category = 'Trim -M' THEN 5
+          WHEN ranked.search_category = 'De-tan -M' THEN 6
+          WHEN ranked.search_category = 'Bleach -M' THEN 7
           ELSE 999
         END
       `;
@@ -3620,8 +4153,9 @@ END AS distance
           WHEN ranked.search_category = 'Eye Brow -F' THEN 1
           WHEN ranked.search_category = 'Facial -F' THEN 2
           WHEN ranked.search_category = 'Clean-Up -F' THEN 3
-          WHEN ranked.search_category = 'Hair Cut V -F' THEN 4
-          WHEN ranked.search_category = 'Hair Cut U -F' THEN 5
+          WHEN ranked.search_category = 'Head massage -F' THEN 4
+          WHEN ranked.search_category = 'Hair Cut V -F' THEN 5
+          WHEN ranked.search_category = 'Hair Cut U -F' THEN 6
           ELSE 999
         END
       `;
@@ -3633,11 +4167,16 @@ END AS distance
         ranked.category_name,
         ranked.search_category,
         ranked.discounted_amount,
-        CONCAT('https://storage.googleapis.com/gloup-images/', ranked.imageKey) AS image
+        ranked.amount,
+        CASE
+          WHEN ranked.imageKey LIKE 'http%' THEN ranked.imageKey
+          ELSE CONCAT('https://storage.googleapis.com/gloup-images/', ranked.imageKey)
+        END AS image
 
       FROM (
         SELECT
           S.discounted_amount,
+          S.amount,
 
           -- Category ID
           C.id AS category_id,
@@ -3731,12 +4270,13 @@ END AS distance
 
 
   // Category Filter
-  if (categoryId) {
+  const resolvedCatIds = await resolveServiceCategoryIds(categoryId);
+  if (resolvedCatIds.length > 0) {
     whereConditions += `
-      AND S.service_category = :categoryId
+      AND S.service_category IN (:categoryIds)
     `;
-    replacements.categoryId = categoryId;
-  } else {
+    replacements.categoryIds = resolvedCatIds;
+  } else if (!categoryId) {
     whereConditions += `
       AND (
         C.name LIKE '%-M'
@@ -4048,7 +4588,8 @@ END AS distance
         where: { id: userId, status: 'active' },
         attributes: [
           'id', 'firstname', 'lastname', 'email', 'phone',
-          'profilePic', 'gender', 'age', 'date_of_birth', 'city', 'country'
+          'profilePic', 'gender', 'age', 'date_of_birth', 'city', 'country',
+          'wallet', 'invited_code', 'status'
         ],
         raw: true
       });
@@ -4075,15 +4616,33 @@ END AS distance
       console.log(payload);
 
       if (Object.keys(payload).length > 0) {
-        await userDbController.Models.User.update(payload, {
-          where: { id: userId, status: 'active' }
-        });
+        try {
+          await userDbController.Models.User.update(payload, {
+            where: { id: userId, status: 'active' }
+          });
+        } catch (error) {
+          if (error.name !== 'SequelizeUniqueConstraintError') throw error;
+          // One taken email/phone must not throw away the rest of the form: gender is
+          // required to book, and the app sends it together with the contact details.
+          const taken = Object.keys(error.fields || {}).filter((f) => f === 'email' || f === 'phone');
+          const rest = { ...payload };
+          taken.forEach((f) => delete rest[f]);
+          if (taken.length > 0 && Object.keys(rest).length > 0) {
+            await userDbController.Models.User.update(rest, {
+              where: { id: userId, status: 'active' }
+            });
+          }
+          throw { duplicateField: taken[0] || 'email' };
+        }
       }
 
       return true;
     } catch (error) {
       console.error("updateProfileV2 error:", error);
-      if (error.name === 'SequelizeUniqueConstraintError') {
+      if (error.duplicateField === 'phone') {
+        throw Error.BadRequest("Phone number is already in use by another account");
+      }
+      if (error.duplicateField || error.name === 'SequelizeUniqueConstraintError') {
         throw Error.BadRequest("Email is already in use by another account");
       }
       throw Error.InternalError("Failed to update user profile");
@@ -4161,10 +4720,14 @@ END AS distance
     }
   },
 
-  createOrderV2: async (orderData, transaction) => {
+  // Resolved separately so the booking transaction (and its slot lock) is not
+  // held open while this extra lookup runs.
+  getBookingLocationSnapshot: async (userId, storeId) => bookingLocationSnapshot(userId, storeId),
+
+  createOrderV2: async (orderData, transaction, location = undefined) => {
     try {
-      const location = await bookingLocationSnapshot(orderData.user_id, orderData.store_id);
-      return await userDbController.Models.appointments.create({ ...orderData, ...location }, { transaction });
+      const snapshot = location !== undefined ? location : await bookingLocationSnapshot(orderData.user_id, orderData.store_id);
+      return await userDbController.Models.appointments.create({ ...orderData, ...snapshot }, { transaction });
     } catch (error) {
       console.error("createOrderV2 Error:", error);
       throw Error.InternalError("Failed to create order: " + (error.message || error));
@@ -4178,5 +4741,402 @@ END AS distance
       console.error("addAppointmentItems Error:", error);
       throw Error.InternalError("Failed to add appointment items");
     }
+  },
+
+  /**
+   * Search individual services by name and return them with their store info.
+   * Query params: q, lat, lng, gender, category, page, limit
+   */
+  searchServices: async ({ q, lat, lng, gender, category, page = 1, limit = 20 }) => {
+    try {
+      const offset = (page - 1) * limit;
+      const hasLocation = lat != null && lng != null;
+
+      let distanceSelect = `NULL AS distance_m`;
+      let distanceOrder = ``;
+      if (hasLocation) {
+        distanceSelect = `
+          ST_Distance_Sphere(
+            pa.location,
+            ST_GeomFromText(CONCAT('POINT(', :lng, ' ', :lat, ')'))
+          ) AS distance_m`;
+        distanceOrder = `distance_m ASC,`;
+      }
+
+      let genderClause = ``;
+      if (gender && gender !== 'unisex') {
+        genderClause = `AND (ss.service_for = :gender OR ss.service_for = 'unisex' OR ss.service_for IS NULL)`;
+      }
+
+      let categoryClause = ``;
+      if (category) {
+        categoryClause = `AND sc.name = :category`;
+      }
+
+      const paDedupClause = hasLocation
+        ? `AND (
+          pa.id IS NULL OR NOT EXISTS (
+            SELECT 1 FROM PartnerAddress pa2
+            WHERE pa2.store_id = pa.store_id
+              AND pa2.status = 'active'
+              AND pa2.id <> pa.id
+              AND (
+                ST_Distance_Sphere(pa2.location, ST_GeomFromText(CONCAT('POINT(', :lng, ' ', :lat, ')')))
+                  < ST_Distance_Sphere(pa.location, ST_GeomFromText(CONCAT('POINT(', :lng, ' ', :lat, ')')))
+                OR (
+                  ST_Distance_Sphere(pa2.location, ST_GeomFromText(CONCAT('POINT(', :lng, ' ', :lat, ')')))
+                    = ST_Distance_Sphere(pa.location, ST_GeomFromText(CONCAT('POINT(', :lng, ' ', :lat, ')')))
+                  AND pa2.id < pa.id
+                )
+              )
+          )
+        )`
+        : `AND (
+          pa.id IS NULL OR NOT EXISTS (
+            SELECT 1 FROM PartnerAddress pa2
+            WHERE pa2.store_id = pa.store_id
+              AND pa2.status = 'active'
+              AND pa2.id < pa.id
+          )
+        )`;
+
+      const searchTokens = tokenizeSearchTerms(q);
+      const replacements = { limit, offset };
+      let searchWhereSql = "1=1";
+      if (searchTokens.length > 0) {
+        searchWhereSql = searchTokens
+          .map((tok, idx) => {
+            const param = `qTok_${idx}`;
+            replacements[param] = `%${escapeLikePattern(tok)}%`;
+            return `(ss.service_name LIKE :${param} ESCAPE '!' OR s.name LIKE :${param} ESCAPE '!' OR sc.name LIKE :${param} ESCAPE '!')`;
+          })
+          .join(" AND ");
+      }
+
+      const sql = `
+        SELECT
+          ss.id AS service_id,
+          ss.service_name,
+          ss.amount,
+          ss.discounted_amount,
+          ss.fake_price,
+          ss.tier_discounts,
+          ss.service_category,
+          ss.duration,
+          ss.service_for,
+          s.id AS store_id,
+          s.name AS store_name,
+          s.images AS store_images,
+          sc.name AS category_name,
+          CASE
+            WHEN COALESCE(NULLIF(ss.image, ''), sc.imageKey) LIKE 'http%' THEN COALESCE(NULLIF(ss.image, ''), sc.imageKey)
+            WHEN COALESCE(NULLIF(ss.image, ''), sc.imageKey) IS NOT NULL AND COALESCE(NULLIF(ss.image, ''), sc.imageKey) != '' THEN CONCAT('https://storage.googleapis.com/gloup-images/', TRIM(LEADING '/' FROM COALESCE(NULLIF(ss.image, ''), sc.imageKey)))
+            ELSE NULL
+          END AS category_image,
+          COALESCE(
+            (SELECT AVG(r.rating) FROM Reviews r WHERE r.store_id = s.id AND r.status = 'active'),
+            0
+          ) AS store_rating,
+          ${distanceSelect}
+        FROM StoreServices ss
+        JOIN Store s ON ss.store_id = s.id
+        LEFT JOIN PartnerAddress pa ON pa.store_id = s.id AND pa.status = 'active'
+        LEFT JOIN Servicecategory sc ON sc.id = ss.service_category
+        WHERE ss.status = 'active'
+          AND s.status = 'active'
+          AND s.completion_status = 'completed'
+          AND ${searchWhereSql}
+          ${paDedupClause}
+          ${genderClause}
+          ${categoryClause}
+        ORDER BY ${distanceOrder} ss.priority DESC, ss.amount ASC
+        LIMIT :limit OFFSET :offset
+      `;
+
+      const countSql = `
+        SELECT COUNT(DISTINCT ss.id) AS total
+        FROM StoreServices ss
+        JOIN Store s ON ss.store_id = s.id
+        LEFT JOIN PartnerAddress pa ON pa.store_id = s.id AND pa.status = 'active'
+        LEFT JOIN Servicecategory sc ON sc.id = ss.service_category
+        WHERE ss.status = 'active'
+          AND s.status = 'active'
+          AND s.completion_status = 'completed'
+          AND ${searchWhereSql}
+          ${genderClause}
+          ${categoryClause}
+      `;
+
+      if (hasLocation) { replacements.lat = lat; replacements.lng = lng; }
+      if (gender && gender !== 'unisex') replacements.gender = gender;
+      if (category) replacements.category = category;
+
+      const [rows, [countRow]] = await Promise.all([
+        connection.query(sql, {
+          replacements,
+          type: Sequelize.QueryTypes.SELECT,
+        }),
+        connection.query(countSql, {
+          replacements,
+          type: Sequelize.QueryTypes.SELECT,
+        }),
+      ]);
+
+      // How many salons offer each service on this page. One grouped query over the page's
+      // names (a per-row subquery runs for every match before LIMIT and is far too slow).
+      const names = [...new Set(rows.map((r) => r.service_name).filter(Boolean))];
+      if (names.length > 0) {
+        const counts = await connection.query(
+          `SELECT ss.service_name, COUNT(DISTINCT ss.store_id) AS salon_count
+           FROM StoreServices ss
+           JOIN Store s ON s.id = ss.store_id
+           WHERE ss.service_name IN (:names)
+             AND ss.status = 'active'
+             AND s.status = 'active'
+             AND s.completion_status = 'completed'
+           GROUP BY ss.service_name`,
+          { replacements: { names }, type: Sequelize.QueryTypes.SELECT }
+        );
+        const byName = new Map(counts.map((c) => [c.service_name, Number(c.salon_count) || 0]));
+        rows.forEach((r) => { r.salon_count = byName.get(r.service_name) || 0; });
+      }
+
+      return { services: rows, total: countRow?.total || 0, page, limit };
+    } catch (error) {
+      console.error('searchServices error:', error);
+      throw Error.InternalError('Failed to search services');
+    }
+  },
+
+  /**
+   * Multi-day slot availability summary for date strip badges ("N left", "Full", "Closed")
+   * and "Next available" recommendation when a day is full/closed.
+   */
+  getStoreSlotSummary: async ({ store_id, from, days = 14, quantity = 1 }) => {
+    try {
+      const safeDays = Math.min(Math.max(parseInt(days, 10) || 14, 1), 31);
+      const start = from ? new Date(`${assertDateOnly(from, "from")}T00:00:00Z`) : new Date();
+      const fromD = toDateOnly(start);
+      const endDate = new Date(start);
+      endDate.setUTCDate(endDate.getUTCDate() + safeDays - 1);
+      const toD = toDateOnly(endDate);
+
+      const [holidayBundle, allSlots, blockedRows, bookedRows] = await Promise.all([
+        userDbController.app.listStoreHolidaysForRange(store_id, fromD, toD),
+        connection.query(
+          `SELECT id, \`from\`, day FROM Slots WHERE store_id = :store_id AND status = 'active' ORDER BY \`from\` ASC`,
+          { replacements: { store_id }, type: Sequelize.QueryTypes.SELECT }
+        ),
+        connection.query(
+          `SELECT slot_id, DATE_FORMAT(blocked_date, '%Y-%m-%d') AS d FROM SlotBlockedDates WHERE store_id = :store_id AND blocked_date BETWEEN :fromD AND :toD`,
+          { replacements: { store_id, fromD, toD }, type: Sequelize.QueryTypes.SELECT }
+        ),
+        connection.query(
+          `SELECT slot_id, DATE_FORMAT(booking_date, '%Y-%m-%d') AS d, COUNT(id) AS cnt FROM appointments WHERE store_id = :store_id AND DATE(booking_date) BETWEEN :fromD AND :toD AND ${SLOT_OCCUPANCY_SQL} GROUP BY slot_id, DATE_FORMAT(booking_date, '%Y-%m-%d')`,
+          { replacements: { store_id, fromD, toD }, type: Sequelize.QueryTypes.SELECT }
+        ),
+      ]);
+
+      const closedSet = new Set(holidayBundle?.dates || []);
+      const blockedSet = new Set(blockedRows.map((r) => `${r.d}:${r.slot_id}`));
+      const bookedMap = new Map(bookedRows.map((r) => [`${r.d}:${r.slot_id}`, parseInt(r.cnt, 10) || 0]));
+      const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+      const now = new Date();
+      const summary = [];
+      let nextAvailable = null;
+
+      for (let i = 0; i < safeDays; i++) {
+        const cur = new Date(start);
+        cur.setUTCDate(cur.getUTCDate() + i);
+        const ymd = toDateOnly(cur);
+        const dayName = dayNames[cur.getUTCDay()];
+        const isClosed = closedSet.has(ymd);
+
+        if (isClosed) {
+          summary.push({ date: ymd, available_count: 0, is_closed: true });
+          continue;
+        }
+
+        const daySlots = allSlots.filter((s) => !s.day || s.day === dayName);
+        let availableCount = 0;
+        for (const slot of daySlots) {
+          if (blockedSet.has(`${ymd}:${slot.id}`)) continue;
+          const cnt = bookedMap.get(`${ymd}:${slot.id}`) || 0;
+          if (cnt >= quantity) continue;
+
+          // Skip elapsed times for today (IST approximate check using server local time)
+          if (ymd === toDateOnly(now) && slot.from) {
+            const [hh, mm] = String(slot.from).split(":").map(Number);
+            if (!isNaN(hh) && !isNaN(mm)) {
+              const slotDt = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm);
+              if (slotDt <= now) continue;
+            }
+          }
+
+          availableCount++;
+          if (!nextAvailable) {
+            nextAvailable = { date: ymd, time: slot.from };
+          }
+        }
+
+        summary.push({ date: ymd, available_count: availableCount, is_closed: false });
+      }
+
+      return { days: summary, next_available: nextAvailable };
+    } catch (error) {
+      console.error("getStoreSlotSummary error:", error);
+      throw Error.InternalError("Failed to fetch slot summary");
+    }
+  },
+
+  /**
+   * Clusters active, completed partner stores into normalized (city, area)
+   * localities around (latitude, longitude), computing weighted locality
+   * centroids, exact spherical distance, and live salon counts.
+   */
+  getNearbyLocalitiesV2: async ({
+    latitude,
+    longitude,
+    radiusKm = 25,
+    limit = 8,
+    q = null,
+  }) => {
+    const lat = Number(latitude);
+    const lng = Number(longitude);
+    const safeRadiusKm = Math.min(100, Math.max(1, Number(radiusKm) || 25));
+    const safeLimit = Math.min(25, Math.max(1, Number(limit) || 8));
+    const trimmedQuery = typeof q === "string" ? q.trim() : "";
+
+    const cacheKey = `nearby_localities_v1_${lat.toFixed(2)}_${lng.toFixed(2)}_${safeRadiusKm}_${safeLimit}_${trimmedQuery.toLowerCase()}`;
+
+    return cacheAside(cacheKey, 180, async () => {
+      const queryWithinRadius = async (rKm) => {
+        const earthRadiusKm = 6371;
+        const latDelta = (rKm / earthRadiusKm) * (180 / Math.PI);
+        const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180));
+        const lngDelta = ((rKm / earthRadiusKm) * (180 / Math.PI)) / cosLat;
+
+        const replacements = {
+          latitude: lat,
+          longitude: lng,
+          minLat: lat - latDelta,
+          maxLat: lat + latDelta,
+          minLng: lng - lngDelta,
+          maxLng: lng + lngDelta,
+          radiusInMeters: rKm * 1000,
+          fetchLimit: safeLimit * 3,
+        };
+
+        let searchSql = "";
+        if (trimmedQuery) {
+          searchSql = " AND (LOWER(TRIM(PA.area)) LIKE :qLike OR LOWER(TRIM(PA.city)) LIKE :qLike)";
+          replacements.qLike = `%${trimmedQuery.toLowerCase()}%`;
+        }
+
+        const sql = `
+          SELECT
+            MAX(TRIM(PA.area)) AS area,
+            MAX(TRIM(PA.city)) AS city,
+            COUNT(DISTINCT S.id) AS salonCount,
+            AVG(CAST(PA.latitude AS DECIMAL(10,6))) AS centroidLat,
+            AVG(CAST(PA.longitude AS DECIMAL(10,6))) AS centroidLng,
+            MIN(ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude))) / 1000 AS minDistanceKm
+          FROM Store S
+          JOIN PartnerAddress PA
+            ON PA.store_id = S.id
+            AND PA.status = 'active'
+          WHERE
+            S.status = 'active'
+            AND S.completion_status = 'completed'
+            AND NULLIF(TRIM(PA.area), '') IS NOT NULL
+            AND NULLIF(TRIM(PA.city), '') IS NOT NULL
+            AND PA.latitude REGEXP '^-?[0-9]+(\\.[0-9]+)?$'
+            AND PA.longitude REGEXP '^-?[0-9]+(\\.[0-9]+)?$'
+            AND CAST(PA.latitude AS DECIMAL(10,6)) BETWEEN :minLat AND :maxLat
+            AND CAST(PA.longitude AS DECIMAL(10,6)) BETWEEN :minLng AND :maxLng
+            AND ST_Distance_Sphere(PA.location, POINT(:longitude, :latitude)) <= :radiusInMeters
+            ${searchSql}
+          GROUP BY TRIM(LOWER(PA.city)), TRIM(LOWER(PA.area))
+          HAVING salonCount > 0
+          ORDER BY minDistanceKm ASC, salonCount DESC, area ASC
+          LIMIT :fetchLimit
+        `;
+
+        return runRead(sql, {
+          replacements,
+          type: Sequelize.QueryTypes.SELECT,
+        });
+      };
+
+      let rows = await queryWithinRadius(safeRadiusKm);
+      if (rows.length === 0 && safeRadiusKm < 100) {
+        rows = await queryWithinRadius(100);
+      }
+
+      const haversineKm = (lat1, lon1, lat2, lon2) => {
+        const toRad = (deg) => (deg * Math.PI) / 180;
+        const dLat = toRad(lat2 - lat1);
+        const dLon = toRad(lon2 - lon1);
+        const a =
+          Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+          Math.cos(toRad(lat1)) *
+            Math.cos(toRad(lat2)) *
+            Math.sin(dLon / 2) *
+            Math.sin(dLon / 2);
+        return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      };
+
+      const normalizeLabel = (raw) =>
+        String(raw || "")
+          .trim()
+          .replace(/\s+/g, " ");
+
+      const qLower = trimmedQuery.toLowerCase();
+
+      return rows
+        .map((row) => {
+          const area = normalizeLabel(row.area);
+          const city = normalizeLabel(row.city);
+          const cLat = Number(row.centroidLat);
+          const cLng = Number(row.centroidLng);
+          const distKm = Number.isFinite(cLat) && Number.isFinite(cLng)
+            ? haversineKm(lat, lng, cLat, cLng)
+            : Number(row.minDistanceKm) || 0;
+          const roundedDist = Math.round(distKm * 10) / 10;
+          const prefixScore = qLower
+            ? area.toLowerCase().startsWith(qLower)
+              ? 2
+              : city.toLowerCase().startsWith(qLower)
+                ? 1
+                : 0
+            : 0;
+
+          return {
+            area,
+            city,
+            displayName: area,
+            latitude: Number.isFinite(cLat) ? Number(cLat.toFixed(6)) : lat,
+            longitude: Number.isFinite(cLng) ? Number(cLng.toFixed(6)) : lng,
+            distanceKm: roundedDist,
+            salonCount: Number(row.salonCount) || 0,
+            _prefixScore: prefixScore,
+          };
+        })
+        .sort((a, b) => {
+          if (b._prefixScore !== a._prefixScore) {
+            return b._prefixScore - a._prefixScore;
+          }
+          if (a.distanceKm !== b.distanceKm) {
+            return a.distanceKm - b.distanceKm;
+          }
+          if (b.salonCount !== a.salonCount) {
+            return b.salonCount - a.salonCount;
+          }
+          return a.area.localeCompare(b.area);
+        })
+        .slice(0, safeLimit)
+        .map(({ _prefixScore, ...item }) => item);
+    });
   }
 }

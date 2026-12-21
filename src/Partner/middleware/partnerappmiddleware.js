@@ -1197,35 +1197,25 @@ partnerappmiddleware.addstore = {
     }
   },
 
-  getDashboardData: async ({ body }) => {
+  getDashboardData: async ({ body, user }) => {
     try {
-      console.log(body.id);
+      const storeId = user?.id || body?.id;
+      if (!storeId) {
+        throw Error.AuthenticationFailed("Partner not authenticated");
+      }
 
-      const isStoreCompleted = await partnerDbController.app.getStoreCompleted(
-        body.id,
-      );
-      console.log(isStoreCompleted.length);
-      // if (isStoreCompleted.length === 0)
-      //    return null
-
+      await partnerDbController.app.getStoreCompleted(storeId);
       const totalEarnings = await partnerDbController.app.getTotalEarnings(
-        body.id,
+        storeId,
       );
       const todayBookings = await partnerDbController.app.getTodayBookings(
-        body.id,
+        storeId,
       );
       const completedAppointments =
-        await partnerDbController.app.getCompletedAppointments(body.id);
+        await partnerDbController.app.getCompletedAppointments(storeId);
       const pendingAppointments =
-        await partnerDbController.app.getPendingAppointments(body.id);
+        await partnerDbController.app.getPendingAppointments(storeId);
 
-      console.log(
-        "GetDashboardData: ",
-        totalEarnings,
-        todayBookings,
-        completedAppointments,
-        pendingAppointments,
-      );
       return {
         totalEarnings: totalEarnings[0].total_amount,
         totalBookings: totalEarnings[0].bookings,
@@ -1234,6 +1224,7 @@ partnerappmiddleware.addstore = {
         pendingAppointments: pendingAppointments[0].appointments_pending,
       };
     } catch (error) {
+      if (error.status) throw error;
       throw Error.SomethingWentWrong(`Get Dashboard Data ${error}`);
     }
   },
@@ -2123,7 +2114,8 @@ partnerappmiddleware.addstore = {
         category_id: partnerappmiddleware.addstore._parseJsonField(
           body.category_id,
         ),
-        wallet_remaining: body.wallet_remaining,
+        // wallet_remaining is intentionally NOT writable here: it is the salon's
+        // payout balance, changed only by bookings (credit) and admin payouts (debit).
         description: body.description,
         deviceId: body.deviceId,
         about: body.about,
@@ -3453,5 +3445,129 @@ partnerappmiddleware.addstore = {
         error.message || "Failed to remove weekly holiday",
       );
     }
+  },
+
+  getOnboardingStateV2: async ({ user }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    return await partnerDbController.app.getOnboardingStateV2(user.id);
+  },
+
+  saveOnboardingDraftV2: async ({ user, body }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    return await partnerDbController.app.saveOnboardingDraftV2(user.id, body || {});
+  },
+
+  uploadOnboardingMediaV2: async ({ user, body, file, files }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    const kind = String(body?.kind || "photo").toLowerCase();
+    const folder =
+      kind === "logo"
+        ? `store/${user.id}/logo`
+        : kind === "bank_doc"
+          ? `store/${user.id}/docs`
+          : `store/${user.id}/images`;
+
+    const allFiles = [];
+    if (file) allFiles.push(file);
+    if (Array.isArray(files)) allFiles.push(...files);
+
+    if (allFiles.length === 0) {
+      throw Error.BadRequest("Please attach an image file");
+    }
+
+    const uploaded = await Promise.all(
+      allFiles.map((item) => uploadToS3(item, folder).then((res) => res.url)),
+    );
+
+    return {
+      url: uploaded[0],
+      urls: uploaded,
+      kind,
+    };
+  },
+
+  submitOnboardingV2: async ({ user }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    return await partnerDbController.app.submitOnboardingV2(user.id);
+  },
+
+  lookupIfscV2: async ({ code }) => {
+    const ifsc = String(code || "").trim().toUpperCase();
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
+      throw Error.BadRequest("Enter a valid 11-character IFSC code");
+    }
+    try {
+      const response = await fetch(`https://ifsc.razorpay.com/${ifsc}`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (response.status === 404) {
+        throw Error.NotFound("IFSC code not found");
+      }
+      if (!response.ok) {
+        throw Error.SomethingWentWrong("Unable to verify IFSC right now");
+      }
+      const data = await response.json();
+      return {
+        ifsc: data.IFSC || ifsc,
+        bank: data.BANK || "",
+        branch: data.BRANCH || "",
+        city: data.CITY || "",
+        state: data.STATE || "",
+      };
+    } catch (error) {
+      if (error.status) throw error;
+      throw Error.SomethingWentWrong("Unable to verify IFSC right now");
+    }
+  },
+
+  getHomeDashboardV2: async ({ user }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    return await partnerDbController.app.getHomeDashboardV2(user.id);
+  },
+
+  updateStoreStatusV2: async ({ user, body }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    const isOpen = body?.is_open !== false;
+    const result = await partnerDbController.app.setStoreOnlineStatusV2(
+      user.id,
+      isOpen,
+    );
+    await partnerDbController.Models.StoreSession.update(
+      { updated_at: isOpen ? new Date() : new Date(0) },
+      { where: { storeId: user.id, status: "active" } },
+    );
+    try {
+      const presence = await import("../../core/utils/presenceService.js");
+      if (isOpen) await presence.markPartnerOnline(user.id);
+      else await presence.markPartnerOffline(user.id);
+    } catch (presenceErr) {
+      console.warn(
+        "[StoreStatusV2] Partner presence Redis update failed:",
+        presenceErr?.message || presenceErr,
+      );
+    }
+    return result;
+  },
+
+  checkInBookingV2: async ({ user, bookingId }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    const id = Number(bookingId);
+    if (!Number.isInteger(id) || id <= 0) {
+      throw Error.BadRequest("Valid booking ID is required");
+    }
+    return await partnerDbController.app.checkInBookingV2(user.id, id);
+  },
+
+  getAlertsV2: async ({ user, category }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    return await partnerDbController.app.getAlertsV2(user.id, category || "all");
+  },
+
+  markAlertsReadV2: async ({ user, body }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    return await partnerDbController.app.markAlertsReadV2(user.id, {
+      alertId: body?.alert_id ? Number(body.alert_id) : undefined,
+      all: body?.all === true || !body?.alert_id,
+    });
   },
 };

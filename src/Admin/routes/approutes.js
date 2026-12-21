@@ -153,12 +153,16 @@ import {
   downloadMonthlyInvoicePDF,
   downloadUsersExcel,
   updaterefundBooking,
+  razorpayRefundBooking,
+  walletRefundBooking,
+  checkRefundStatus,
   getservicecategorylist,
   updateservicecategoryimage,
   createdefaulttimeslot,
   blockAndUnblockSlot,
   getBlockedSlots,
   getlanguage,
+  getamenitylist,
   getserviceprovidedfor,
   getallpartnersubscription,
   getpartnersubscriptionbyid,
@@ -240,6 +244,7 @@ approutes.post('/generateDefaultSlots', verifyadmin, createdefaulttimeslot);
 approutes.post('/blockandunblockslot', verifyadmin, blockAndUnblockSlot);
 approutes.post('/getblockedslots', verifyadmin, getBlockedSlots);
 approutes.post('/getlanguagelist', verifyadmin, getlanguage);
+approutes.post('/getamenitylist', verifyadmin, getamenitylist);
 approutes.post('/getserviceprovidedforoptions', verifyadmin, getserviceprovidedfor);
 
 // Store holidays (one-off + weekly) — any salon via store_id
@@ -401,6 +406,9 @@ approutes.post("/getinvoicepartnersmonthly", verifyadmin, getInvoicePartnersMont
 approutes.post("/getmonthlyinvoicedetails", verifyadmin, getMonthlyInvoiceDetailsForPartner);
 approutes.post("/downloadmonthlyinvoicepdf/:partnerId", verifyadmin, downloadMonthlyInvoicePDF);
 approutes.post("/refundbookings", verifyadmin, updaterefundBooking);
+approutes.post("/razorpayrefund", verifyadmin, razorpayRefundBooking);
+approutes.post("/walletrefund", verifyadmin, walletRefundBooking);
+approutes.post("/checkrefundstatus", verifyadmin, checkRefundStatus);
 
 approutes.post("/getCancelledOrders", verifyadmin, getCancelledOrders);
 approutes.post("/getTopSaloon", verifyadmin, getTopPerformingSalon);

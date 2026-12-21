@@ -191,6 +191,7 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
         {
           otp: 0,
           otpExpiration: data.expiry,
+          otp_attempts: 0,
         },
         {
           where: {
@@ -201,6 +202,35 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
     } catch (error) {
       console.log("🚀 ~ error:", error);
       throw Error.InternalError("cannot set expiry ");
+    }
+  },
+  updateWhatsAppPreference: async (storeId, phone, enabled) => {
+    try {
+      return await partnerDbController.Models.Store.update(
+        {
+          whatsapp_alerts: Boolean(enabled),
+          whatsapp_number: enabled ? phone : null,
+        },
+        { where: { id: storeId } },
+      );
+    } catch (error) {
+      console.log("🚀 ~ updateWhatsAppPreference error:", error);
+    }
+  },
+  incrementOtpAttempts: async (storeId) => {
+    try {
+      await partnerDbController.Models.Store.increment("otp_attempts", {
+        by: 1,
+        where: { id: storeId },
+      });
+      const updated = await partnerDbController.Models.Store.findByPk(storeId, {
+        attributes: ["id", "otp_attempts"],
+        raw: true,
+      });
+      return Number(updated?.otp_attempts || 0);
+    } catch (error) {
+      console.log("🚀 ~ incrementOtpAttempts error:", error);
+      return 1;
     }
   },
   createOTPLog: async (data) => {
@@ -223,9 +253,12 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
   createPartner: async (body) => {
     try {
       const tempEmail = `${body.phone}@temp.gloup.app`;
+      const whatsappEnabled = body.whatsapp_alerts !== false;
       return await partnerDbController.Models.Store.create({
         phone: body.phone,
         email: tempEmail,
+        whatsapp_alerts: whatsappEnabled,
+        whatsapp_number: whatsappEnabled ? body.phone : null,
         status: "active",
       });
     } catch (error) {
@@ -236,7 +269,7 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
   updateOTPExpiry: async (data) => {
     try {
       return await partnerDbController.Models.Store.update(
-        { otp: 0, optExpiration: 0 },
+        { otp: 0, otpExpiration: null, otp_attempts: 0 },
         { where: { id: data.id } },
         { plain: true, returning: true },
       );
@@ -1478,6 +1511,7 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
           {
             where: {
               id: data.id,
+              store_id: id,
             },
           },
         );
@@ -1630,7 +1664,22 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
             S.logo,
             S.services_provided_for,
             S.languages,
-            S.is_premium
+            S.is_premium,
+            S.owner_name,
+            S.salon_classification,
+            S.gloup_offer_status,
+            S.ownership_type,
+            S.uses_computer,
+            S.uses_billing_software,
+            S.billing_software_name,
+            DATE_FORMAT(S.opening_date, '%Y-%m-%d') AS opening_date,
+            S.chair_count,
+            S.employee_count,
+            TIME_FORMAT(S.opening_time, '%H:%i') AS opening_time,
+            TIME_FORMAT(S.closing_time, '%H:%i') AS closing_time,
+            S.working_days,
+            S.amenities_other,
+            S.notes
             FROM Store S
             LEFT JOIN PartnerAddress A ON S.id = A.store_id
             WHERE S.id = :store_id `;
@@ -4692,5 +4741,898 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
         partnerDbController.app.listWeeklyHolidays(storeId),
       ]);
       return { holidays, weekly, weekday_names: WEEKDAY_NAMES };
+    },
+
+    getOnboardingStateV2: async (storeId) => {
+      const [store, address, slots, weeklyRows, amenitiesMaster, storeAmenities, servicesCount] =
+        await Promise.all([
+          partnerDbController.Models.Store.findByPk(storeId, { raw: true }),
+          partnerDbController.Models.PartnerAddress.findOne({
+            where: { store_id: storeId },
+            raw: true,
+          }),
+          partnerDbController.Models.Slots.findAll({
+            where: { store_id: storeId, status: "active" },
+            raw: true,
+          }),
+          partnerDbController.Models.StoreWeeklyHolidays.findAll({
+            where: { store_id: storeId },
+            raw: true,
+          }),
+          partnerDbController.Models.Aminities.findAll({
+            attributes: ["id", "name", "icon"],
+            raw: true,
+          }),
+          partnerDbController.Models.StoreAminities.findAll({
+            where: { store_id: storeId },
+            raw: true,
+          }),
+          partnerDbController.Models.StoreServices.count({
+            where: { store_id: storeId, status: "active" },
+          }),
+        ]);
+
+      if (!store) {
+        throw Error.NotFound("Store not found");
+      }
+
+      const parseJson = (val, fallback) => {
+        if (val === null || val === undefined) return fallback;
+        if (typeof val === "string") {
+          try {
+            return JSON.parse(val);
+          } catch {
+            return fallback;
+          }
+        }
+        return val;
+      };
+
+      const images = parseJson(store.images, []);
+      const languages = parseJson(store.languages, []);
+      let shifts = parseJson(store.shifts, null);
+      if (!Array.isArray(shifts) || shifts.length === 0) {
+        const seen = new Map();
+        for (const s of slots) {
+          if (!s.from || !s.to) continue;
+          const from = String(s.from).slice(0, 5);
+          const to = String(s.to).slice(0, 5);
+          const key = `${from}-${to}`;
+          if (!seen.has(key)) {
+            seen.set(key, {
+              label: s.notes || (seen.size === 0 ? "Shift 1 · Morning" : `Shift ${seen.size + 1}`),
+              from,
+              to,
+            });
+          }
+        }
+        shifts = Array.from(seen.values());
+      }
+
+      const closedWeekdays = new Set(weeklyRows.map((w) => Number(w.weekday)));
+      const allWeekdays = [1, 2, 3, 4, 5, 6, 0];
+      const openDays = allWeekdays.filter((d) => !closedWeekdays.has(d));
+
+      const selectedAmenityIds = new Set(
+        storeAmenities.map((sa) => Number(sa.aminities_id)),
+      );
+      const parsedAmenityCol = parseJson(store.amenities, []);
+      if (Array.isArray(parsedAmenityCol)) {
+        for (const id of parsedAmenityCol) {
+          const num = Number(id);
+          if (!Number.isNaN(num) && num > 0) selectedAmenityIds.add(num);
+        }
+      }
+
+      const hasBasicDetails = Boolean(
+        store.name?.trim() &&
+          store.owner_name?.trim() &&
+          (store.salon_phone?.trim() || store.phone?.trim()),
+      );
+      const hasBusinessTeam = Boolean(
+        store.income?.trim() &&
+          Array.isArray(languages) &&
+          languages.length > 0 &&
+          Number(store.chair_count || 0) > 0,
+      );
+      const hasLocation = Boolean(
+        address &&
+          address.addressLine1?.trim() &&
+          address.city?.trim() &&
+          address.zipcode,
+      );
+      const photoCount = Array.isArray(images) ? images.length : 0;
+      const hasPhotos = photoCount >= 3;
+      const hasHoursShifts = openDays.length > 0 && shifts.length > 0;
+      const payoutMode = store.payout_mode || "bank";
+      const hasPayoutTarget =
+        payoutMode === "upi"
+          ? Boolean(store.upi_id?.trim())
+          : Boolean(store.account_number?.trim() && store.ifsc_code?.trim());
+      const hasKycBank = Boolean(store.pan_number?.trim() && hasPayoutTarget);
+
+      const hasSalonType = Boolean(store.store_type && store.ownership_type);
+      const missingSections = [];
+      if (!hasSalonType) missingSections.push("salon_type");
+      if (!hasBasicDetails) missingSections.push("basic_details");
+      if (!hasBusinessTeam) missingSections.push("business_team");
+      if (!hasLocation) missingSections.push("location");
+      if (!hasPhotos) missingSections.push("photos");
+      if (!hasHoursShifts) missingSections.push("hours_shifts");
+      if (!hasKycBank) missingSections.push("kyc_bank");
+
+      const stepMap = {
+        basic_details: 0,
+        business_team: 1,
+        location: 2,
+        photos: 3,
+        hours_shifts: 4,
+        kyc_bank: 5,
+      };
+      const firstMissingKey = missingSections.find((key) => key !== "salon_type");
+      const firstMissingStep =
+        firstMissingKey !== undefined ? stepMap[firstMissingKey] : null;
+      const isProfileComplete = missingSections.length === 0;
+
+      let onboardingStage;
+      if (
+        store.status === "terminated" ||
+        store.status === "inactive" ||
+        store.completion_status === "terminated"
+      ) {
+        onboardingStage = "blocked";
+      } else if (store.completion_status === "suspended") {
+        onboardingStage = "suspended";
+      } else if (!hasSalonType) {
+        onboardingStage = "salon_type";
+      } else if (!isProfileComplete) {
+        onboardingStage = "profile";
+      } else if (store.completion_status === "completed") {
+        onboardingStage = "approved";
+      } else if (store.completion_status === "rejected") {
+        onboardingStage = "rejected";
+      } else if (store.submitted_at) {
+        onboardingStage = "under_review";
+      } else {
+        onboardingStage = "preview";
+      }
+
+      const partnerCode =
+        store.partner_code ||
+        (store.completion_status === "completed"
+          ? `GLP-${100000 + Number(store.id)}`
+          : null);
+
+      return {
+        store_id: store.id,
+        partner_code: partnerCode,
+        completion_status: store.completion_status || "pending",
+        status: store.status || "active",
+        onboarding_stage: onboardingStage,
+        missing_sections: missingSections,
+        first_missing_step: firstMissingStep,
+        is_profile_complete: isProfileComplete,
+        submitted_at: store.submitted_at || null,
+        approved_at: store.approved_at || null,
+        rejection_reason: store.rejection_reason || null,
+        store_type: store.store_type || null,
+        ownership_type: store.ownership_type || null,
+        name: store.name || "",
+        owner_name: store.owner_name || "",
+        salon_phone: store.salon_phone || "",
+        owner_phone: store.phone || "",
+        whatsapp_alerts: Boolean(store.whatsapp_alerts),
+        income: store.income || "",
+        languages,
+        chair_count: Number(store.chair_count || 1),
+        employee_count: Number(store.employee_count || 0),
+        address: address
+          ? {
+              addressLine1: address.addressLine1 || "",
+              area: address.area || "",
+              city: address.city || "",
+              pincode: address.zipcode ? String(address.zipcode) : "",
+              state: address.state || "",
+              district: address.district || "",
+              latitude: address.latitude ? Number(address.latitude) : null,
+              longitude: address.longitude ? Number(address.longitude) : null,
+            }
+          : null,
+        logo: store.logo || null,
+        images: Array.isArray(images) ? images : [],
+        about: store.about || store.description || "",
+        selected_amenity_ids: Array.from(selectedAmenityIds),
+        amenities_master: amenitiesMaster,
+        open_days: openDays,
+        shifts,
+        pan_number: store.pan_number || "",
+        gstin: store.gstin || "",
+        payout_mode: payoutMode,
+        bank_account_holder: store.bank_account_holder || store.owner_name || "",
+        account_number: store.account_number || "",
+        ifsc_code: store.ifsc_code || "",
+        upi_id: store.upi_id || "",
+        bank_doc_url: store.bank_doc_url || null,
+        services_count: Number(servicesCount || 0),
+        checklist: {
+          basic_details: hasBasicDetails,
+          business_team: hasBusinessTeam,
+          location: hasLocation,
+          photos: hasPhotos,
+          photo_count: photoCount,
+          hours_shifts: hasHoursShifts,
+          kyc_bank: hasKycBank,
+          services_min_3: Number(servicesCount || 0) >= 3,
+        },
+        review_timeline: {
+          submitted: Boolean(store.submitted_at),
+          documents_checked: Boolean(store.documents_checked || store.completion_status === "completed"),
+          bank_verified: Boolean(store.bank_verified || store.completion_status === "completed"),
+          live: store.completion_status === "completed",
+        },
+      };
+    },
+
+    saveOnboardingDraftV2: async (storeId, body = {}) => {
+      const t = await partnerDbController.connection.transaction();
+      try {
+        const store = await partnerDbController.Models.Store.findByPk(storeId, {
+          transaction: t,
+        });
+        if (!store) {
+          throw Error.NotFound("Store not found");
+        }
+
+        const updates = {};
+        if (body.store_type !== undefined) updates.store_type = body.store_type;
+        if (body.ownership_type !== undefined) updates.ownership_type = body.ownership_type;
+        if (body.name !== undefined) updates.name = String(body.name).trim();
+        if (body.owner_name !== undefined) updates.owner_name = String(body.owner_name).trim();
+        if (body.salon_phone !== undefined) updates.salon_phone = String(body.salon_phone).trim();
+        if (body.whatsapp_alerts !== undefined) {
+          updates.whatsapp_alerts = Boolean(body.whatsapp_alerts);
+          updates.whatsapp_number = body.whatsapp_alerts ? store.phone : null;
+        }
+        if (body.income !== undefined) updates.income = body.income;
+        if (body.languages !== undefined) updates.languages = body.languages;
+        if (body.chair_count !== undefined) {
+          updates.chair_count = Math.max(1, parseInt(body.chair_count, 10) || 1);
+        }
+        if (body.employee_count !== undefined) {
+          const emp = Math.max(0, parseInt(body.employee_count, 10) || 0);
+          updates.employee_count = emp;
+          updates.team_size = String(emp);
+        }
+        if (body.about !== undefined) {
+          updates.about = body.about;
+          updates.description = body.about;
+        }
+        if (body.logo !== undefined) updates.logo = body.logo;
+        if (body.images !== undefined && Array.isArray(body.images)) {
+          updates.images = JSON.stringify(body.images);
+          if (body.images.length > 0 && !store.salon_image) {
+            updates.salon_image = body.images[0];
+          }
+        }
+        if (body.pan_number !== undefined) {
+          updates.pan_number = String(body.pan_number).trim().toUpperCase();
+        }
+        if (body.gstin !== undefined) {
+          updates.gstin = body.gstin ? String(body.gstin).trim().toUpperCase() : null;
+        }
+        if (body.payout_mode !== undefined) {
+          updates.payout_mode = body.payout_mode === "upi" ? "upi" : "bank";
+        }
+        if (body.bank_account_holder !== undefined) {
+          updates.bank_account_holder = String(body.bank_account_holder).trim();
+        }
+        if (body.account_number !== undefined) {
+          updates.account_number = String(body.account_number).trim();
+        }
+        if (body.ifsc_code !== undefined) {
+          updates.ifsc_code = String(body.ifsc_code).trim().toUpperCase();
+        }
+        if (body.upi_id !== undefined) {
+          updates.upi_id = body.upi_id ? String(body.upi_id).trim() : null;
+        }
+        if (body.bank_doc_url !== undefined) {
+          updates.bank_doc_url = body.bank_doc_url || null;
+          if (body.bank_doc_url) {
+            updates.docs = JSON.stringify([body.bank_doc_url]);
+          }
+        }
+        if (body.shifts !== undefined && Array.isArray(body.shifts)) {
+          updates.shifts = body.shifts;
+        }
+
+        // Address upsert
+        if (body.address && typeof body.address === "object") {
+          const addr = body.address;
+          const lat = parseFloat(addr.latitude);
+          const lng = parseFloat(addr.longitude);
+          const hasCoords = Number.isFinite(lat) && Number.isFinite(lng);
+          const addressData = {
+            addressLine1: String(addr.addressLine1 || "").trim(),
+            area: String(addr.area || addr.city || "").trim(),
+            city: String(addr.city || "").trim(),
+            state: addr.state ? String(addr.state).trim() : null,
+            district: addr.district ? String(addr.district).trim() : null,
+            zipcode: addr.pincode ? parseInt(String(addr.pincode).replace(/\D/g, ""), 10) || null : null,
+            latitude: hasCoords ? String(lat) : null,
+            longitude: hasCoords ? String(lng) : null,
+            location: {
+              type: "Point",
+              coordinates: [hasCoords ? lng : 0, hasCoords ? lat : 0],
+            },
+            status: "active",
+          };
+
+          if (store.address_id) {
+            await partnerDbController.Models.PartnerAddress.update(addressData, {
+              where: { id: store.address_id },
+              transaction: t,
+            });
+          } else {
+            const createdAddr = await partnerDbController.Models.PartnerAddress.create(
+              { ...addressData, store_id: storeId },
+              { transaction: t },
+            );
+            updates.address_id = createdAddr.id;
+          }
+        }
+
+        // Amenities sync
+        if (Array.isArray(body.amenity_ids)) {
+          const ids = body.amenity_ids
+            .map((x) => parseInt(x, 10))
+            .filter((n) => Number.isFinite(n) && n > 0);
+          await partnerDbController.Models.StoreAminities.destroy({
+            where: { store_id: storeId },
+            transaction: t,
+          });
+          if (ids.length > 0) {
+            await partnerDbController.Models.StoreAminities.bulkCreate(
+              ids.map((id) => ({
+                store_id: storeId,
+                aminities_id: id,
+                status: "active",
+              })),
+              { transaction: t },
+            );
+          }
+        }
+
+        // Weekly closed days + shifts -> Slots sync
+        if (Array.isArray(body.open_days)) {
+          const openSet = new Set(body.open_days.map((d) => Number(d)).filter((d) => d >= 0 && d <= 6));
+          const closedDays = [0, 1, 2, 3, 4, 5, 6].filter((d) => !openSet.has(d));
+          await partnerDbController.Models.StoreWeeklyHolidays.destroy({
+            where: { store_id: storeId },
+            transaction: t,
+          });
+          if (closedDays.length > 0) {
+            const now = new Date();
+            await partnerDbController.Models.StoreWeeklyHolidays.bulkCreate(
+              closedDays.map((weekday) => ({
+                store_id: storeId,
+                weekday,
+                reason: "Weekly off",
+                created_at: now,
+                updated_at: now,
+              })),
+              { transaction: t },
+            );
+          }
+        }
+
+        if (Array.isArray(body.shifts) || Array.isArray(body.open_days)) {
+          const effectiveShifts = Array.isArray(body.shifts)
+            ? body.shifts
+            : Array.isArray(store.shifts)
+              ? store.shifts
+              : [];
+          const weeklyRows = Array.isArray(body.open_days)
+            ? null
+            : await partnerDbController.Models.StoreWeeklyHolidays.findAll({
+                where: { store_id: storeId },
+                transaction: t,
+                raw: true,
+              });
+          const openSet = Array.isArray(body.open_days)
+            ? new Set(body.open_days.map((d) => Number(d)))
+            : new Set(
+                [0, 1, 2, 3, 4, 5, 6].filter(
+                  (d) => !weeklyRows.some((w) => Number(w.weekday) === d),
+                ),
+              );
+
+          if (effectiveShifts.length > 0) {
+            await partnerDbController.Models.Slots.update(
+              { status: "inactive" },
+              { where: { store_id: storeId }, transaction: t },
+            );
+            const slotRows = [];
+            for (const dayIdx of openSet) {
+              const dayName = WEEKDAY_NAMES[dayIdx];
+              if (!dayName) continue;
+              for (const shift of effectiveShifts) {
+                if (!shift?.from || !shift?.to) continue;
+                slotRows.push({
+                  store_id: storeId,
+                  day: dayName,
+                  from: String(shift.from).length === 5 ? `${shift.from}:00` : shift.from,
+                  to: String(shift.to).length === 5 ? `${shift.to}:00` : shift.to,
+                  notes: shift.label || "",
+                  status: "active",
+                });
+              }
+            }
+            if (slotRows.length > 0) {
+              await partnerDbController.Models.Slots.bulkCreate(slotRows, {
+                transaction: t,
+              });
+            }
+          }
+        }
+
+        if (Object.keys(updates).length > 0) {
+          await partnerDbController.Models.Store.update(updates, {
+            where: { id: storeId },
+            transaction: t,
+          });
+        }
+
+        await t.commit();
+        return await partnerDbController.app.getOnboardingStateV2(storeId);
+      } catch (error) {
+        await t.rollback();
+        if (error.status) throw error;
+        console.error("❌ [DB] saveOnboardingDraftV2 error:", error);
+        throw Error.SomethingWentWrong(error.message || "Failed to save onboarding draft");
+      }
+    },
+
+    submitOnboardingV2: async (storeId) => {
+      const state = await partnerDbController.app.getOnboardingStateV2(storeId);
+      const { checklist } = state;
+      const missing = [];
+      if (!state.store_type || !state.ownership_type) missing.push("Salon type");
+      if (!checklist.basic_details) missing.push("Basic details");
+      if (!checklist.business_team) missing.push("Business & team");
+      if (!checklist.location) missing.push("Location");
+      if (!checklist.photos) missing.push("At least 3 salon photos");
+      if (!checklist.hours_shifts) missing.push("Hours & shifts");
+      if (!checklist.kyc_bank) missing.push("KYC & bank");
+
+      if (missing.length > 0) {
+        throw Error.BadRequest(`Please complete: ${missing.join(", ")}`);
+      }
+
+      const partnerCode = state.partner_code || `GLP-${100000 + Number(storeId)}`;
+      const nextCompletionStatus =
+        state.completion_status === "completed" ? "completed" : "pending";
+      await partnerDbController.Models.Store.update(
+        {
+          submitted_at: state.submitted_at || new Date(),
+          completion_status: nextCompletionStatus,
+          rejection_reason: null,
+          partner_code: partnerCode,
+        },
+        { where: { id: storeId } },
+      );
+
+      return await partnerDbController.app.getOnboardingStateV2(storeId);
+    },
+
+    getHomeDashboardV2: async (storeId) => {
+      const store = await Store.findByPk(storeId);
+      if (!store) {
+        throw Error.NotFound("Store not found");
+      }
+
+      const onboarding = await partnerDbController.app.getOnboardingStateV2(storeId);
+      const now = new Date();
+      const istNow = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+      const todayIst = istNow.toISOString().slice(0, 10);
+
+      const lastWeekDate = new Date(istNow);
+      lastWeekDate.setUTCDate(lastWeekDate.getUTCDate() - 7);
+      const lastWeekIst = lastWeekDate.toISOString().slice(0, 10);
+
+      // Monday of current IST week
+      const dayOfWeekMon0 = (istNow.getUTCDay() + 6) % 7;
+      const weekStartDate = new Date(istNow);
+      weekStartDate.setUTCDate(weekStartDate.getUTCDate() - dayOfWeekMon0);
+      const weekStartIst = weekStartDate.toISOString().slice(0, 10);
+
+      // Month start / prev month start
+      const year = istNow.getUTCFullYear();
+      const month = istNow.getUTCMonth();
+      const monthStartIst = `${year}-${String(month + 1).padStart(2, "0")}-01`;
+      const prevMonthDate = new Date(Date.UTC(year, month - 1, 1));
+      const prevMonthStartIst = prevMonthDate.toISOString().slice(0, 10);
+
+      // Next Friday payout label
+      const fridayOffset = (5 - istNow.getUTCDay() + 7) % 7 || 7;
+      const nextFriday = new Date(istNow);
+      nextFriday.setUTCDate(nextFriday.getUTCDate() + fridayOffset);
+      const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      const monthNames = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+      ];
+      const payoutDateLabel = `${dayNames[nextFriday.getUTCDay()]}, ${nextFriday.getUTCDate()} ${monthNames[nextFriday.getUTCMonth()]}`;
+      const comparisonLabel = `vs last ${dayNames[lastWeekDate.getUTCDay()]}`;
+
+      const formatTime12 = (hhmm) => {
+        if (!hhmm || typeof hhmm !== "string") return "";
+        const [hRaw, mRaw] = hhmm.split(":");
+        const h = Number(hRaw);
+        const m = Number(mRaw || 0);
+        if (Number.isNaN(h)) return hhmm;
+        const suffix = h >= 12 ? "PM" : "AM";
+        const h12 = h % 12 === 0 ? 12 : h % 12;
+        return `${h12}:${String(m).padStart(2, "0")} ${suffix}`;
+      };
+
+      const closureInfo = await partnerDbController.app.getStoreClosureForDate(
+        storeId,
+        todayIst,
+      );
+      const effectiveShifts =
+        Array.isArray(onboarding.shifts) && onboarding.shifts.length > 0
+          ? onboarding.shifts
+          : Array.isArray(store.shifts)
+            ? store.shifts
+            : [];
+      let todayHoursLabel = "9:00 AM – 8:00 PM";
+      if (closureInfo) {
+        const reasonText = closureInfo.reason ? String(closureInfo.reason) : "Holiday";
+        todayHoursLabel = `Closed today · ${reasonText}`;
+      } else if (effectiveShifts.length > 0) {
+        const firstShift = effectiveShifts[0];
+        const lastShift = effectiveShifts[effectiveShifts.length - 1];
+        if (firstShift?.from && lastShift?.to) {
+          todayHoursLabel = `${formatTime12(firstShift.from)} – ${formatTime12(lastShift.to)}`;
+        }
+      } else if (store.opening_time && store.closing_time) {
+        todayHoursLabel = `${formatTime12(String(store.opening_time))} – ${formatTime12(String(store.closing_time))}`;
+      }
+
+      const [kpiRow] = await connection.query(
+        `
+        SELECT
+          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) = :todayIst AND status IN ('booked','confirmed','completed') THEN amount ELSE 0 END), 0) AS today_revenue,
+          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) = :lastWeekIst AND status IN ('booked','confirmed','completed') THEN amount ELSE 0 END), 0) AS last_week_revenue,
+          SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) = :todayIst AND status = 'completed' THEN 1 ELSE 0 END) AS today_done,
+          SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) = :todayIst AND status IN ('booked','confirmed') THEN 1 ELSE 0 END) AS today_remaining,
+          COALESCE(SUM(CASE WHEN status IN ('booked','confirmed','completed') THEN amount ELSE 0 END), 0) AS overall_revenue,
+          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :monthStartIst AND status IN ('booked','confirmed','completed') THEN amount ELSE 0 END), 0) AS month_revenue,
+          SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :monthStartIst AND status IN ('booked','confirmed','completed') THEN 1 ELSE 0 END) AS month_bookings,
+          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :prevMonthStartIst AND DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) < :monthStartIst AND status IN ('booked','confirmed','completed') THEN amount ELSE 0 END), 0) AS prev_month_revenue,
+          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :weekStartIst AND status = 'completed' THEN amount ELSE 0 END), 0) AS week_completed_revenue,
+          SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :weekStartIst AND status = 'completed' THEN 1 ELSE 0 END) AS week_completed_count
+        FROM appointments
+        WHERE store_id = :storeId
+        `,
+        {
+          replacements: {
+            storeId,
+            todayIst,
+            lastWeekIst,
+            monthStartIst,
+            prevMonthStartIst,
+            weekStartIst,
+          },
+          type: Sequelize.QueryTypes.SELECT,
+        },
+      );
+
+      const [ratingRow] = await connection.query(
+        `
+        SELECT ROUND(COALESCE(AVG(rating), 0), 1) AS avg_rating
+        FROM Reviews
+        WHERE store_id = :storeId
+        `,
+        {
+          replacements: { storeId },
+          type: Sequelize.QueryTypes.SELECT,
+        },
+      );
+
+      const unreadAlertsCount = await Models.PartnerNotificationLogs.count({
+        where: { partner_id: storeId, is_read: false },
+      });
+
+      const upcomingRows = await appointments.findAll({
+        attributes: [
+          "id",
+          "user_id",
+          "booking_date",
+          "slot_id",
+          "amount",
+          "payment_status",
+          "status",
+          "customer_name",
+        ],
+        where: {
+          store_id: storeId,
+          booking_date: { [Op.gte]: new Date(`${todayIst}T00:00:00+05:30`) },
+          status: { [Op.in]: ["booked", "confirmed"] },
+        },
+        include: [
+          {
+            model: User,
+            attributes: ["firstname", "lastname", "phone"],
+            required: false,
+          },
+          {
+            model: Slots,
+            as: "Slot",
+            attributes: ["from", "to"],
+            required: false,
+          },
+        ],
+        order: [
+          ["booking_date", "ASC"],
+          [Sequelize.col("Slot.from"), "ASC"],
+        ],
+        limit: 6,
+      });
+
+      const formattedUpcoming = [];
+      for (const row of upcomingRows) {
+        const plain = row.toJSON();
+        const items = await appointment_items.findAll({
+          where: { appointment_id: plain.id },
+          include: [
+            {
+              model: StoreServices,
+              attributes: ["service_name"],
+              required: false,
+            },
+          ],
+        });
+        const serviceNames = items
+          .map((item) => item.StoreService?.service_name)
+          .filter(Boolean);
+        const rawCategory = serviceNames[0] || "SERVICE";
+
+        const customerFullName =
+          plain.customer_name ||
+          [plain.User?.firstname, plain.User?.lastname].filter(Boolean).join(" ").trim() ||
+          "Guest Customer";
+        const slotFrom = formatSlotTime(plain.Slot?.from);
+        const apptIso = buildAppointmentDateTime(plain.booking_date, plain.Slot?.from);
+        let timeLabel = "Today";
+        let timeMain = "--:--";
+        let timeMeridiem = "";
+        if (slotFrom) {
+          const [hhStr, mmStr] = slotFrom.split(":");
+          const hh = Number(hhStr);
+          const suffix = hh >= 12 ? "PM" : "AM";
+          const h12 = hh % 12 === 0 ? 12 : hh % 12;
+          timeMain = `${h12}:${mmStr}`;
+          timeMeridiem = suffix;
+          timeLabel = `${h12}:${mmStr} ${suffix}`;
+        }
+        let minutesUntil = null;
+        if (apptIso) {
+          const diffMs = new Date(apptIso).getTime() - now.getTime();
+          minutesUntil = Math.round(diffMs / 60000);
+        }
+
+        formattedUpcoming.push({
+          id: plain.id,
+          customer_name: customerFullName,
+          services_label: serviceNames.length > 0 ? serviceNames.join(" + ") : "Salon service",
+          service_category: String(rawCategory).toUpperCase(),
+          slot_time_label: timeLabel,
+          time_part: timeMain,
+          meridiem_part: timeMeridiem,
+          appointment_at: apptIso,
+          booking_date: toIstDatePart(plain.booking_date),
+          minutes_until: minutesUntil,
+          amount: Number(plain.amount || 0),
+          payment_status: plain.payment_status || "paid",
+          status: plain.status || "booked",
+        });
+      }
+
+      const todayRevenue = Number(kpiRow?.today_revenue || 0);
+      const lastWeekRevenue = Number(kpiRow?.last_week_revenue || 0);
+      const todayChangePct =
+        lastWeekRevenue > 0
+          ? Math.round(((todayRevenue - lastWeekRevenue) / lastWeekRevenue) * 100)
+          : 0;
+
+      const monthRevenue = Number(kpiRow?.month_revenue || 0);
+      const prevMonthRevenue = Number(kpiRow?.prev_month_revenue || 0);
+      const monthChangePct =
+        prevMonthRevenue > 0
+          ? Math.round(((monthRevenue - prevMonthRevenue) / prevMonthRevenue) * 100)
+          : 0;
+
+      const sinceDate = store.createdAt ? new Date(store.createdAt) : now;
+      const sinceLabel = `since ${monthNames[sinceDate.getUTCMonth()]} ${sinceDate.getUTCFullYear()}`;
+
+      const salonName = (store.name || "").trim() || "Glow Studio";
+      const initials = salonName
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map((w) => w[0].toUpperCase())
+        .join("") || "GL";
+
+      const upNext = formattedUpcoming.length > 0 ? formattedUpcoming[0] : null;
+      const upcomingList = formattedUpcoming.length > 1 ? formattedUpcoming.slice(1) : [];
+
+      let cancelFees;
+      try {
+        const [cancelRow] = await connection.query(
+          `
+          SELECT COUNT(*) AS salon_cancels
+          FROM refund_requests rr
+          INNER JOIN appointments a ON a.id = rr.appointment_id
+          WHERE a.store_id = :storeId
+            AND DATE(DATE_ADD(a.booking_date, INTERVAL 330 MINUTE)) >= :weekStartIst
+            AND rr.reason LIKE 'Salon%'
+          `,
+          {
+            replacements: { storeId, weekStartIst },
+            type: Sequelize.QueryTypes.SELECT,
+          },
+        );
+        cancelFees = Number(cancelRow?.salon_cancels || 0) * 200;
+      } catch {
+        cancelFees = 0;
+      }
+
+      return {
+        store_id: store.id,
+        initials,
+        owner_name: (store.owner_name || "").trim() || salonName,
+        salon_name: salonName,
+        partner_code: onboarding.partner_code || `GLP-${100000 + Number(store.id)}`,
+        is_open: Boolean(store.is_online !== false && !closureInfo),
+        is_online: store.is_online !== false,
+        today_hours_label: todayHoursLabel,
+        unread_alerts_count: Number(unreadAlertsCount || 0),
+        is_profile_complete: onboarding.is_profile_complete,
+        missing_sections: onboarding.missing_sections,
+        first_missing_step: onboarding.first_missing_step,
+        kpis: {
+          today_revenue: todayRevenue,
+          today_revenue_change_pct: todayChangePct,
+          today_comparison_label: comparisonLabel,
+          today_appointments_total:
+            Number(kpiRow?.today_done || 0) + Number(kpiRow?.today_remaining || 0),
+          today_appointments_done: Number(kpiRow?.today_done || 0),
+          today_appointments_remaining: Number(kpiRow?.today_remaining || 0),
+          overall_revenue: Number(kpiRow?.overall_revenue || 0),
+          since_label: sinceLabel,
+          month_revenue: monthRevenue,
+          month_bookings: Number(kpiRow?.month_bookings || 0),
+          month_change_pct: monthChangePct,
+        },
+        up_next: upNext,
+        next_payout: {
+          amount: Number(kpiRow?.week_completed_revenue || 0),
+          completed_bookings_this_week: Number(kpiRow?.week_completed_count || 0),
+          payout_date_label: payoutDateLabel,
+          security_deposit: Number(store.security_deposit ?? 2000),
+          cancel_fees: cancelFees,
+          rating: Number(ratingRow?.avg_rating || 0),
+        },
+        upcoming_bookings: upcomingList,
+      };
+    },
+
+    setStoreOnlineStatusV2: async (storeId, isOpen) => {
+      const store = await Store.findByPk(storeId);
+      if (!store) {
+        throw Error.NotFound("Store not found");
+      }
+      await Store.update(
+        { is_online: Boolean(isOpen) },
+        { where: { id: storeId } },
+      );
+      return { is_open: Boolean(isOpen) };
+    },
+
+    checkInBookingV2: async (storeId, appointmentId) => {
+      const booking = await appointments.findOne({
+        where: { id: appointmentId, store_id: storeId },
+      });
+      if (!booking) {
+        throw Error.NotFound("Booking not found");
+      }
+      if (["cancelled", "refunded", "completed"].includes(booking.status)) {
+        throw Error.BadRequest(`Booking cannot be checked in from state "${booking.status}"`);
+      }
+      if (booking.status !== "confirmed") {
+        await appointments.update(
+          { status: "confirmed" },
+          { where: { id: appointmentId, store_id: storeId } },
+        );
+      }
+      return { id: booking.id, status: "confirmed" };
+    },
+
+    getAlertsV2: async (storeId, category = "all") => {
+      const inferCategory = (row) => {
+        const raw = String(row.category || "").trim().toLowerCase();
+        const text = `${row.title || ""} ${row.description || ""}`.toLowerCase();
+        if (raw && raw !== "booking") return raw;
+        if (text.includes("cancel") || text.includes("refund")) return "cancel";
+        if (text.includes("payout") || text.includes("settled")) return "payout";
+        if (text.includes("subscription") || text.includes("renew") || text.includes("plan")) {
+          return "subscription";
+        }
+        if (text.includes("review") || text.includes("★") || text.includes("rating")) {
+          return "review";
+        }
+        return raw || "booking";
+      };
+
+      const [rows, unreadCount] = await Promise.all([
+        Models.PartnerNotificationLogs.findAll({
+          where: { partner_id: storeId },
+          order: [
+            ["date", "DESC"],
+            ["id", "DESC"],
+          ],
+          limit: 100,
+        }),
+        Models.PartnerNotificationLogs.count({
+          where: { partner_id: storeId, is_read: false },
+        }),
+      ]);
+
+      const normalized = rows.map((n) => ({
+        id: n.id,
+        title: n.title || "Notification",
+        description: n.description || "",
+        category: inferCategory(n),
+        is_read: Boolean(n.is_read),
+        read_at: n.read_at || null,
+        date: n.date || null,
+        image: n.image || null,
+      }));
+
+      const filterKey = String(category || "all").toLowerCase();
+      const filterMap = {
+        bookings: new Set(["booking", "cancel"]),
+        booking: new Set(["booking", "cancel"]),
+        money: new Set(["payout", "subscription", "money"]),
+        reviews: new Set(["review", "reviews"]),
+        review: new Set(["review", "reviews"]),
+      };
+      const items =
+        filterKey === "all"
+          ? normalized
+          : filterMap[filterKey]
+            ? normalized.filter((item) => filterMap[filterKey].has(item.category))
+            : normalized.filter((item) => item.category === filterKey);
+
+      return {
+        unread_count: Number(unreadCount || 0),
+        items,
+      };
+    },
+
+    markAlertsReadV2: async (storeId, { alertId, all = false } = {}) => {
+      const where = { partner_id: storeId, is_read: false };
+      if (!all && alertId) {
+        where.id = alertId;
+      }
+      await Models.PartnerNotificationLogs.update(
+        { is_read: true, read_at: new Date() },
+        { where },
+      );
+      const unreadCount = await Models.PartnerNotificationLogs.count({
+        where: { partner_id: storeId, is_read: false },
+      });
+      return { unread_count: Number(unreadCount || 0) };
     },
   }));

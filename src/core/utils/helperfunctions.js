@@ -10,11 +10,12 @@ import {
 } from "../../core/utils/fcmTokenService.js";
 import { sendPushNotification } from "../../core/utils/pushNotificationService.js";
 import { adminDbController } from "../../core/database/Controller/AdminDbController.js";
-import { uploadToS3 } from "../../core/utils/s3/s3Upload.js";
-import { sendInvoiceViaWhatsApp } from "../../core/utils/invoiceWhatsapp.js";
 import { runMonthlyPartnerReports } from "../../core/utils/monthlyReportWhatsapp.js";
 import { sendBookingCancelledWhatsApp } from "../../core/utils/whatsappNotification.js";
-import generateInvoicePDF from "../../core/utils/generateInvoicePDF.js";
+import { withLeaderLock } from "./leaderLock.js";
+import { reconcilePayments } from "../services/paymentReconciliation.js";
+import { queueMode, enqueuePartnerInvoice } from "../queue/jobs.js";
+import { sendPartnerInvoice } from "../queue/handlers/partnerInvoice.js";
 import cron from 'node-cron';
 
 
@@ -83,14 +84,35 @@ helperfunction.validations = {
 
 
 export class CronHelper {
+    /**
+     * Every job is wrapped in a Redis leader lock (`cronOnce`), so running the API on several
+     * instances no longer repeats the job (and re-sends customer messages) once per instance.
+     * Set RUN_CRON=false on API instances to keep schedulers off them entirely and run a single
+     * scheduler instance instead.
+     */
     static initCronJobs() {
+        if (process.env.RUN_CRON === "false") {
+            console.log("[cron] RUN_CRON=false: scheduled jobs are disabled on this instance");
+            return;
+        }
         this.scheduleSubscriptionUpdates();
         this.schedulePendingAppointmentExpiry();
         this.scheduleDailyPartnerInvoices();
+        this.schedulePaymentReconciliation();
         this.scheduleCancelledBookingNotify();
         this.scheduleMonthlyPartnerReports();
 
         // Add other cron jobs here
+    }
+
+    /**
+     * Run `fn` only if this instance wins the lock for this tick. The lock is held for `ttlMs`
+     * (not released early), so pick a value below the schedule interval and above the run time.
+     */
+    static cronOnce(name, ttlMs, fn) {
+        return withLeaderLock(name, ttlMs, fn, { release: false }).catch((error) => {
+            console.error(`[cron] ${name} failed:`, error);
+        });
     }
 
     // On the 1st of each month: last month's report PDF to every salon over
@@ -99,11 +121,13 @@ export class CronHelper {
     // are skipped (see runMonthlyPartnerReports).
     static scheduleMonthlyPartnerReports() {
         cron.schedule('0 10,12,15,18 1 * *', async () => {
-            try {
-                await runMonthlyPartnerReports();
-            } catch (error) {
-                console.error("Error in monthly partner report cron:", error);
-            }
+            await CronHelper.cronOnce("monthly-partner-reports", 50 * 60 * 1000, async () => {
+                try {
+                    await runMonthlyPartnerReports();
+                } catch (error) {
+                    console.error("Error in monthly partner report cron:", error);
+                }
+            });
         }, {
             timezone: 'Asia/Kolkata'
         });
@@ -114,55 +138,58 @@ export class CronHelper {
     // (gloup_partner_invoice template, via sendInvoiceViaWhatsApp).
     static scheduleDailyPartnerInvoices() {
         cron.schedule('30 20 * * *', async () => {
-            try {
-                const { partners, date } = await adminDbController.app.getInvoicePartnersToday();
+            await CronHelper.cronOnce("daily-partner-invoices", 3 * 60 * 60 * 1000, async () => {
+                try {
+                    const { partners, date } = await adminDbController.app.getInvoicePartnersToday();
 
-                let sent = 0;
-                let failed = 0;
+                    let sent = 0;
+                    let failed = 0;
+                    let queued = 0;
 
-                for (const partner of partners) {
-                    try {
-                        const invoice = await adminDbController.app.getInvoiceDetailsForPartner({
-                            partner_id: partner.partner_id,
-                            date,
-                        });
-
-                        const pdfBuffer = await generateInvoicePDF(invoice);
-
-                        const uploaded = await uploadToS3(
-                            {
-                                originalname: `invoice-${partner.partner_id}-${date}.pdf`,
-                                mimetype: "application/pdf",
-                                buffer: pdfBuffer,
-                            },
-                            "invoices"
-                        );
-
-                        const result = await sendInvoiceViaWhatsApp({
-                            partner: invoice.partner,
-                            pdfUrl: uploaded.url,
-                            invoiceDate: date,
-                            payoutAmount: invoice.total_amount,
-                        });
-
-                        if (result?.skipped) {
+                    for (const partner of partners) {
+                        try {
+                            if (queueMode() === "queue") {
+                                // Worker renders the PDF; the deterministic job id makes a
+                                // repeated run for the same partner/date a no-op.
+                                await enqueuePartnerInvoice({ partner_id: partner.partner_id, date });
+                                queued++;
+                                continue;
+                            }
+                            const result = await sendPartnerInvoice({ partner_id: partner.partner_id, date });
+                            if (result.sent) sent++; else failed++;
+                        } catch (partnerError) {
                             failed++;
-                        } else {
-                            sent++;
+                            console.error(
+                                `[Cron] Failed to send invoice for partner ${partner.partner_id}:`,
+                                partnerError
+                            );
                         }
-                    } catch (partnerError) {
-                        failed++;
-                        console.error(
-                            `[Cron] Failed to send invoice for partner ${partner.partner_id}:`,
-                            partnerError
-                        );
                     }
-                }
 
-                console.log(`[Cron] Daily partner invoices: ${sent} sent, ${failed} failed/skipped (${date})`);
-            } catch (error) {
-                console.error("Error in daily partner invoice cron:", error);
-            }
+                    console.log(`[Cron] Daily partner invoices: ${sent} sent, ${queued} queued, ${failed} failed/skipped (${date})`);
+                } catch (error) {
+                    console.error("Error in daily partner invoice cron:", error);
+                }
+            });
+        }, {
+            timezone: 'Asia/Kolkata'
+        });
+    }
+
+    // Every 15 minutes: finalise payments Razorpay captured but we never recorded (lost webhook,
+    // app killed after paying). See services/paymentReconciliation.js.
+    static schedulePaymentReconciliation() {
+        cron.schedule('*/15 * * * *', async () => {
+            await CronHelper.cronOnce("payment-reconciliation", 10 * 60 * 1000, async () => {
+                try {
+                    const stats = await reconcilePayments();
+                    if (stats.finalized || stats.topups || stats.errors) {
+                        console.log("[Cron] Payment reconciliation:", JSON.stringify(stats));
+                    }
+                } catch (error) {
+                    console.error("Error in payment reconciliation cron:", error);
+                }
+            });
         }, {
             timezone: 'Asia/Kolkata'
         });
@@ -170,14 +197,16 @@ export class CronHelper {
 
     static schedulePendingAppointmentExpiry() {
         cron.schedule('*/2 * * * *', async () => {
-            try {
-                const expiredCount = await userDbController.app.expirePendingAppointments();
-                if (expiredCount > 0) {
-                    console.log(`[Cron] Released ${expiredCount} expired pending appointment(s)`);
+            await CronHelper.cronOnce("pending-appointment-expiry", 90 * 1000, async () => {
+                try {
+                    const expiredCount = await userDbController.app.expirePendingAppointments();
+                    if (expiredCount > 0) {
+                        console.log(`[Cron] Released ${expiredCount} expired pending appointment(s)`);
+                    }
+                } catch (error) {
+                    console.error("Error in pending appointment expiry cron:", error);
                 }
-            } catch (error) {
-                console.error("Error in pending appointment expiry cron:", error);
-            }
+            });
         }, {
             timezone: 'Asia/Kolkata'
         });
@@ -191,29 +220,31 @@ export class CronHelper {
     // silently cancels the pending send — no separate "undo" plumbing needed.
     static scheduleCancelledBookingNotify() {
         cron.schedule('*/2 * * * *', async () => {
-            try {
-                const due = await adminDbController.app.getDueCancelBookingNotifications();
-                for (const row of due) {
-                    try {
-                        // Only mark sent when MSG91 accepted it; a failed send
-                        // stays due and is retried on the next run (for up to
-                        // a day — see getDueCancelBookingNotifications).
-                        const sent = await sendBookingCancelledWhatsApp(row.appointment_id);
-                        if (!sent) {
-                            console.warn(`[Cron] Cancel-booking WhatsApp not sent for refund request ${row.id}, will retry`);
-                            continue;
+            await CronHelper.cronOnce("cancelled-booking-notify", 90 * 1000, async () => {
+                try {
+                    const due = await adminDbController.app.getDueCancelBookingNotifications();
+                    for (const row of due) {
+                        try {
+                            // Only mark sent when MSG91 accepted it; a failed send
+                            // stays due and is retried on the next run (for up to
+                            // a day — see getDueCancelBookingNotifications).
+                            const sent = await sendBookingCancelledWhatsApp(row.appointment_id);
+                            if (!sent) {
+                                console.warn(`[Cron] Cancel-booking WhatsApp not sent for refund request ${row.id}, will retry`);
+                                continue;
+                            }
+                            await adminDbController.app.markCancelNotificationSent(row.id);
+                        } catch (rowError) {
+                            console.error(
+                                `[Cron] Failed to send cancel-booking WhatsApp for refund request ${row.id}:`,
+                                rowError
+                            );
                         }
-                        await adminDbController.app.markCancelNotificationSent(row.id);
-                    } catch (rowError) {
-                        console.error(
-                            `[Cron] Failed to send cancel-booking WhatsApp for refund request ${row.id}:`,
-                            rowError
-                        );
                     }
+                } catch (error) {
+                    console.error("Error in cancelled-booking notify cron:", error);
                 }
-            } catch (error) {
-                console.error("Error in cancelled-booking notify cron:", error);
-            }
+            });
         }, {
             timezone: 'Asia/Kolkata'
         });
@@ -221,36 +252,38 @@ export class CronHelper {
 
     static scheduleSubscriptionUpdates() {
         cron.schedule('0 0 * * *', async () => {
-            try {
-                const datelimit = new Date().toISOString().split('T')[0];
-                const todayorders = await userDbController.app.gettodayorders(datelimit);
+            await CronHelper.cronOnce("midnight-appointment-reminders", 30 * 60 * 1000, async () => {
+                try {
+                    const datelimit = new Date().toISOString().split('T')[0];
+                    const todayorders = await userDbController.app.gettodayorders(datelimit);
 
-                if (todayorders.length === 0) return;
+                    if (todayorders.length === 0) return;
 
-                for (const order of todayorders) {
-                    if (!order.device_id || !order.user_id) continue;
+                    for (const order of todayorders) {
+                        if (!order.device_id || !order.user_id) continue;
 
-                    const token = await persistNormalizedUserToken(
-                        order.user_id,
-                        order.device_id
-                    );
-                    if (!token) continue;
+                        const token = await persistNormalizedUserToken(
+                            order.user_id,
+                            order.device_id
+                        );
+                        if (!token) continue;
 
-                    const storeName = order.name || "your salon";
+                        const storeName = order.name || "your salon";
 
-                    await sendPushNotification({
-                        dedupeKey: `cron:appointment:${datelimit}:${order.user_id}`,
-                        recipients: [{ token, user_id: order.user_id }],
-                        title: "Hey You Have an Appointment Today",
-                        body: `Your Booking with ${storeName} has been confirmed`,
-                        collapseKey: `cron_${datelimit}_${order.user_id}`,
-                        persistLogs: false,
-                    });
+                        await sendPushNotification({
+                            dedupeKey: `cron:appointment:${datelimit}:${order.user_id}`,
+                            recipients: [{ token, user_id: order.user_id }],
+                            title: "Hey You Have an Appointment Today",
+                            body: `Your Booking with ${storeName} has been confirmed`,
+                            collapseKey: `cron_${datelimit}_${order.user_id}`,
+                            persistLogs: false,
+                        });
+                    }
+
+                } catch (error) {
+                    console.error("Error in cron job:", error);
                 }
-
-            } catch (error) {
-                console.error("Error in cron job:", error);
-            }
+            });
         }, {
             timezone: 'Asia/Kolkata'
         });

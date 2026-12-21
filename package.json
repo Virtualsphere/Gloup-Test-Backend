@@ -21,7 +21,8 @@
         "migrate:status": "node scripts/migrate.mjs status",
         "migrate:down": "node scripts/migrate.mjs down",
         "test:holidays": "node --test scripts/test-store-holidays.mjs",
-        "sync:razorpay-plans": "node scripts/sync-razorpay-plans.mjs"
+        "sync:razorpay-plans": "node scripts/sync-razorpay-plans.mjs",
+        "test": "node --env-file=test/.env.test --test --test-concurrency=1 \"test/**/*.test.mjs\""
     },
     "packageManager": "pnpm@9.15.0",
     "dependencies": {
@@ -35,6 +36,7 @@
         "apple-signin-auth": "^2.0.0",
         "axios": "^1.9.0",
         "bcrypt": "^6.0.0",
+        "bullmq": "^6.7.10",
         "chalk": "^5.6.2",
         "compression": "^1.7.5",
         "cors": "^2.8.5",
@@ -53,6 +55,7 @@
         "helmet": "^4.6.0",
         "https": "^1.0.0",
         "iap_verifier": "^0.0.12",
+        "ioredis": "^6.1.0",
         "jsonwebtoken": "^9.0.0",
         "jwk-to-pem": "^2.0.7",
         "lodash": "^4.17.21",

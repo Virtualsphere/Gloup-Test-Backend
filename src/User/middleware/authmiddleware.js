@@ -1,4 +1,7 @@
+import redisClient from "../../core/database/redisClient.js";
+import { reviewerCode, verifyReviewer } from "../../core/utils/reviewerAuth.js";
 import require from "requirejs";
+import { getCachedAuthUser } from "../../core/utils/userCache.js";
 import * as Error from "../../core/errors/ErrorConstant.js";
 import { PayloadCompiler } from "../../core/inc/access/PayloadCompiler.js";
 import { authentications } from "../../core/utils/jwt.js";
@@ -17,12 +20,33 @@ dotenv.config();
 
 const client = new OAuth2Client();
 
+const normalizePhone10 = (raw) => {
+  const digits = String(raw || "").replace(/\D/g, "");
+  return digits.length > 10 ? digits.slice(-10) : digits;
+};
+
+const getDemoAuthConfig = () => {
+  const enabled = String(process.env.DEMO_AUTH_ENABLED || "").toLowerCase() === "true";
+  const otp = String(process.env.DEMO_AUTH_OTP || "1234").trim();
+  const phones = String(process.env.DEMO_AUTH_PHONES || "9999999999,9876543210,9876543211")
+    .split(",")
+    .map(normalizePhone10)
+    .filter(Boolean);
+  return { enabled, otp, phones };
+};
+
+const isDemoPhone = (rawPhone) => {
+  const clean = normalizePhone10(rawPhone);
+  if (!clean) return false;
+  const demo = getDemoAuthConfig();
+  return demo.enabled && demo.phones.includes(clean);
+};
+
 
 export class userauthmiddleware { }
 
 userauthmiddleware.user = {
   otp_login: async ({ body }) => {
-    console.log("🚀 ~ body:", body)
     // const validated = await PayloadCompiler.compile(body, "otpLogin");
     const userFound = await userDbController.auth.checkPhoneExists(body);
 
@@ -43,7 +67,7 @@ userauthmiddleware.user = {
         body.customerId = userFound.id;
         try {
 
-          if (body.phone == "9876543210" || body.phone == "9876543211") {
+          if (reviewerCode(userFound) || isDemoPhone(body.phone)) {
 
             var currentDate = Date.now();
             userFound.expiry = Number(currentDate) + Number(300000);
@@ -86,6 +110,12 @@ userauthmiddleware.user = {
         newUser.expiry = Number(currentDate) + Number(300000);
         var updateUserMeta = await userDbController.auth.createOTPExpiry(newUser);
         const userFound = await userDbController.auth.checkPhoneExists(body);
+
+        if (isDemoPhone(body.phone)) {
+          if (updateUserMeta != null && updateUserMeta != undefined && updateUserMeta[0] == 1) {
+            return "Otp Sent Successfully";
+          }
+        }
 
         const msgSent = await messagingFunction.sendOTP(userFound);
         console.log("🚀 ~ msgSent:", msgSent)
@@ -221,7 +251,6 @@ userauthmiddleware.user = {
   },
 
   appleLogin: async ({ body }, deviceinfo) => {
-    console.log("🚀 ~ body:", body)
     try {
       const appleUser = await appleAuthentication.appleLogin(body);
       console.log("🚀 ~ appleUser:", appleUser)
@@ -311,7 +340,6 @@ userauthmiddleware.user = {
   },
 
   otp_verify: async ({ body }, device) => {
-    console.log("🚀 ~ body:", body)
     const passwordSecret = process.env.passwordSecret;
     const userFound = await userDbController.auth.checkPhoneExists(body);
     if (userFound != null && userFound != undefined && Object.keys(userFound).length != 0) {
@@ -323,8 +351,23 @@ userauthmiddleware.user = {
       if (expired <= expiryMinutes) {
         //expired should be lessthan or equal to 30,000
 
-        // Real OTP verify via MSG91
-        var verifyMsg = await messagingFunction.verifyOTP(body);
+        const demoConfig = getDemoAuthConfig();
+        const cleanPhone = normalizePhone10(body.phone);
+        var verifyMsg;
+        const reviewer = reviewerCode(userFound);
+        if (reviewer) {
+          const valid = await verifyReviewer(redisClient, userFound.id, reviewer, body.otp);
+          verifyMsg = { data: valid ? { type: "success" } : { type: "error", message: "Invalid OTP" } };
+        } else if (demoConfig.enabled && demoConfig.phones.includes(cleanPhone)) {
+          const submittedOtp = String(body.otp || "").trim();
+          verifyMsg =
+            submittedOtp === demoConfig.otp
+              ? { data: { type: "success" } }
+              : { data: { type: "error", message: "Invalid OTP" } };
+        } else {
+          // Real OTP verify via MSG91
+          verifyMsg = await messagingFunction.verifyOTP(body);
+        }
         console.log("🚀 [USER-OTP] Verify result:", verifyMsg.data);
 
         if (verifyMsg.data.type == "success") {
@@ -335,7 +378,19 @@ userauthmiddleware.user = {
             var encryptedToken = CryptoJS.AES.encrypt(token, passwordSecret).toString();
             const addSession = await userDbController.auth.createSession(encryptedToken, device, userFound.id);
             if (addSession != null && addSession != undefined) {
-              return { token: encryptedToken, name: userFound.name };
+              const fullName = [userFound.firstname, userFound.lastname].filter(Boolean).join(" ").trim();
+              const hasName = Boolean((userFound.firstname && String(userFound.firstname).trim().length > 0) || fullName.length > 0 || (userFound.name && String(userFound.name).trim().length > 0));
+              const hasGender = Boolean(userFound.gender && String(userFound.gender).trim().length > 0);
+              const isDetailsFound = Boolean(hasName && hasGender);
+              return {
+                token: encryptedToken,
+                name: fullName || userFound.name || null,
+                firstname: userFound.firstname || null,
+                lastname: userFound.lastname || null,
+                gender: userFound.gender || null,
+                is_details_found: isDetailsFound,
+                is_new_user: !isDetailsFound,
+              };
             } else {
               throw Error.SomethingWentWrong();
             }
@@ -367,7 +422,7 @@ userauthmiddleware.user = {
         //decode token
         const decoded = await authentications.verifyUserJWT(findSession.Token);
         if (decoded != null && decoded != undefined && decoded.status == "active") {
-          const foundUser = await userDbController.auth.checkUserIdExists(decoded);
+          const foundUser = await getCachedAuthUser(decoded.id, () => userDbController.auth.checkUserIdExists(decoded));
           if (foundUser != null && foundUser != undefined && Object.keys(foundUser).length != 0 && foundUser.status === "active") {
             return foundUser;
           } else {
@@ -403,7 +458,7 @@ userauthmiddleware.user = {
         //decode token
         const decoded = await authentications.verifyUserJWT(findSession.Token);
         if (decoded != null && decoded != undefined && decoded.status == "active") {
-          const foundUser = await userDbController.auth.checkUserIdExists(decoded);
+          const foundUser = await getCachedAuthUser(decoded.id, () => userDbController.auth.checkUserIdExists(decoded));
           if (foundUser != null && foundUser != undefined && Object.keys(foundUser).length != 0 && foundUser.status === "active") {
             return foundUser;
           } else {
@@ -426,7 +481,6 @@ userauthmiddleware.user = {
   },
 
   updateprofile: async ({ body, file, user }) => {
-    console.log("🚀 ~ body:", body)
     try {
       const pic = file ? file.path : undefined;
 

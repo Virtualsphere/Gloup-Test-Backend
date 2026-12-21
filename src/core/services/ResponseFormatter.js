@@ -1,4 +1,5 @@
 import { find } from "geo-tz";
+import { resolveDiscountedAmount } from "../utils/resolveDiscountedAmount.js";
 
 /**
  * Format Salon Details Response (v2) with all related data
@@ -213,7 +214,10 @@ export function formatSalonResponse({
     isPremium: store.is_premium,
     rating: Number(ratingData?.avg_rating || 0).toFixed(1),
     reviewCount: ratingData?.reviewCount || 0,
-    gender: store.store_type,
+    gender:
+      formatSalonGender(store.services_provided_for, store.store_type) ||
+      store.store_type ||
+      "Unisex",
     salonimage,
     logo,
     isOpen: checkIfOpen(slots, store.latitude, store.longitude),
@@ -288,7 +292,7 @@ function formatServices(services = []) {
         : null,
 
       // FIXED
-      isPopular: Boolean(service.is_popular),
+      isPopular: Boolean(service.is_popular ?? service.important),
 
       // ADD THESE
       popularRank: service.popular_rank || null,
@@ -298,6 +302,12 @@ function formatServices(services = []) {
       serviceFor: service.service_for || "unisex",
 
       category: service.category_name || null,
+
+      categoryImage: service.category_image
+        ? (String(service.category_image).startsWith("http")
+            ? service.category_image
+            : `https://storage.googleapis.com/gloup-images/${String(service.category_image).replace(/^\/+/, "")}`)
+        : null,
     };
   });
 }
@@ -625,7 +635,36 @@ function formatStoreMediaFields(store) {
 // Highlighted services for the card price ticker (name + exact price).
 // Only services flagged `important` are used; if none are flagged, fall back
 // to the first few so the card still shows a price. Max 5 entries.
-const buildDynamicServices = (servicesList) => {
+function resolveDynamicEntryPrice(entry, pricingCtx) {
+  if (!pricingCtx) {
+    return entry.discountedPrice != null
+      ? Number(entry.discountedPrice)
+      : entry.price != null
+        ? Number(entry.price)
+        : null;
+  }
+  const catPercent = pricingCtx.categoryDiscounts instanceof Map
+    ? pricingCtx.categoryDiscounts.get(entry.serviceCategory)
+    : undefined;
+  const resolved = resolveDiscountedAmount(
+    {
+      amount: entry.price,
+      discounted_amount: entry.discountedPrice,
+      tier_discounts: entry.tierDiscounts,
+      service_category: entry.serviceCategory,
+    },
+    pricingCtx.bookingCount ?? null,
+    catPercent,
+  );
+  if (resolved != null) return Number(resolved);
+  return entry.discountedPrice != null
+    ? Number(entry.discountedPrice)
+    : entry.price != null
+      ? Number(entry.price)
+      : null;
+}
+
+const buildDynamicServices = (servicesList, pricingCtx = null) => {
   try {
     let list = [];
     if (!servicesList) list = [];
@@ -634,23 +673,94 @@ const buildDynamicServices = (servicesList) => {
       const parsed = JSON.parse(servicesList);
       list = Array.isArray(parsed) ? parsed.filter(Boolean) : [];
     }
+    const matched = list.filter((s) => Number(s.matched) === 1);
     const highlighted = list.filter((s) => Number(s.important) === 1);
-    return (highlighted.length ? highlighted : list).slice(0, 5).map((s) => ({
+    const basePool = matched.length ? matched : (highlighted.length ? highlighted : list);
+    const mapped = basePool.map((s) => ({
+      id: s.id != null ? Number(s.id) : null,
       name: s.name,
       price: s.price != null ? Number(s.price) : null,
-      discountedPrice:
-        s.discountedPrice != null
-          ? Number(s.discountedPrice)
-          : s.price != null
-            ? Number(s.price)
-            : null,
+      discountedPrice: resolveDynamicEntryPrice(s, pricingCtx),
+      duration: s.duration ?? null,
+      serviceFor: s.serviceFor ?? null,
+      serviceCategory: s.serviceCategory != null ? Number(s.serviceCategory) : null,
+      categoryName: s.categoryName ?? null,
+      categoryImage: s.categoryImage ?? null,
+      _matched: Number(s.matched) === 1,
     }));
+    if (matched.length) {
+      mapped.sort((a, b) => (a.discountedPrice ?? Infinity) - (b.discountedPrice ?? Infinity));
+    }
+    return mapped.slice(0, 5);
   } catch (e) {
     return [];
   }
 };
 
-export function formatNearbyStores(stores = []) {
+const formatNextSlot = (store) => {
+  const today = store?.nextSlotToday ? String(store.nextSlotToday).trim() : "";
+  if (today) return `today, ${today}`;
+  const tomorrow = store?.nextSlotTomorrow ? String(store.nextSlotTomorrow).trim() : "";
+  if (tomorrow) return `tomorrow, ${tomorrow}`;
+  return null;
+};
+
+const formatSalonGender = (rawProvidedFor, storeType) => {
+  try {
+    let ids = [];
+    if (Array.isArray(rawProvidedFor)) {
+      ids = rawProvidedFor.map(Number).filter(Number.isFinite);
+    } else if (typeof rawProvidedFor === "string" && rawProvidedFor.trim()) {
+      const trimmed = rawProvidedFor.trim();
+      if (trimmed.startsWith("[")) {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) ids = parsed.map(Number).filter(Number.isFinite);
+      } else {
+        ids = trimmed.split(",").map((x) => Number(x.trim())).filter(Number.isFinite);
+      }
+    }
+    if (ids.includes(4) || (ids.includes(1) && ids.includes(2))) return "Unisex";
+    if (ids.includes(1)) return "Men";
+    if (ids.includes(2)) return "Women";
+  } catch (e) {
+    // ignore malformed services_provided_for JSON and fall through
+  }
+  const type = String(storeType || "").toLowerCase().trim();
+  if (type.includes("unisex") || type.includes("family")) return "Unisex";
+  if (type.includes("female") || type.includes("ladies") || type.includes("women")) return "Women";
+  if (type.includes("male") || type.includes("barber") || type === "men") return "Men";
+  return null;
+};
+
+// Best offer on a salon's services, for the "FLAT ₹150 OFF" / "50% OFF" card badge.
+const buildOfferBadge = (servicesList, pricingCtx = null) => {
+  try {
+    const list = !servicesList
+      ? []
+      : Array.isArray(servicesList)
+        ? servicesList
+        : JSON.parse(servicesList);
+    let best = null;
+    for (const s of list.filter(Boolean)) {
+      const strikePrice = Math.max(Number(s.price) || 0, Number(s.fakePrice) || 0);
+      const disc = Number(resolveDynamicEntryPrice(s, pricingCtx));
+      if (!(strikePrice > 0) || !(disc > 0) || disc >= strikePrice) continue; // a 0 price is bad data, not a 100% offer
+      const flat = Math.round(strikePrice - disc);
+      const percent = Math.round((flat / strikePrice) * 100);
+      if (!best || percent > best.percent) {
+        best = { type: "percentage", percent, flat, serviceName: s.name };
+      }
+    }
+    if (!best) return null;
+    // Figma 03: "50% OFF up to ₹100" — the cap is the most this offer saves.
+    const cap = best.flat > 0 ? ` up to ₹${best.flat.toLocaleString("en-IN")}` : "";
+    return { ...best, label: `${best.percent}% OFF${cap}` };
+  } catch (e) {
+    return null;
+  }
+};
+
+export function formatNearbyStores(stores = [], pricingCtx = null) {
   if (!Array.isArray(stores)) return [];
 
   return stores.map((store) => {
@@ -664,6 +774,18 @@ export function formatNearbyStores(stores = []) {
         city: store.city,
       }) || null;
     }
+
+    const dynamicServices = buildDynamicServices(store.servicesList, pricingCtx);
+    const firstHasMatch = dynamicServices.length > 0 && dynamicServices[0]._matched === true;
+    const cleanDynamicServices = dynamicServices.map(({ _matched, ...rest }) => rest);
+    const resolvedName = firstHasMatch
+      ? (cleanDynamicServices[0].name || store.serviceName || null)
+      : (store.serviceName || (cleanDynamicServices[0]?.name ?? null));
+    const resolvedPrice = firstHasMatch && cleanDynamicServices[0].discountedPrice != null
+      ? cleanDynamicServices[0].discountedPrice
+      : (store.servicePrice != null
+          ? store.servicePrice
+          : (cleanDynamicServices[0]?.discountedPrice ?? null));
 
     return {
       id: store.id,
@@ -679,9 +801,16 @@ export function formatNearbyStores(stores = []) {
           : null,
       isPremium: !!store.is_premium,
       isFavorite: !!store.isFavorite,
-      serviceName: store.serviceName || null,
-      servicePrice: store.servicePrice || null,
-      dynamicServices: buildDynamicServices(store.servicesList),
+      serviceName: resolvedName,
+      servicePrice: resolvedPrice,
+      salontype: store.store_type || null,
+      salonGender: formatSalonGender(store.services_provided_for, store.store_type),
+      nextSlot: formatNextSlot(store),
+      ...(store.isOpen !== undefined && store.isOpen !== null
+        ? { isOpen: Boolean(store.isOpen) }
+        : {}),
+      dynamicServices: cleanDynamicServices,
+      offerBadge: buildOfferBadge(store.servicesList, pricingCtx),
       address,
       area: store.area || null,
       city: store.city || null,
@@ -700,6 +829,7 @@ export const formatSalonList = ({
   totalRecords,
   lat,
   lng,
+  pricingCtx = null,
 }) => {
   const totalPages = Math.ceil(totalRecords / limit);
 
@@ -728,6 +858,21 @@ export const formatSalonList = ({
         distance = parseFloat(Number(store.distance || 0).toFixed(2));
       }
 
+      const dynamicServices = buildDynamicServices(store.servicesList, pricingCtx);
+      const firstHasMatch = dynamicServices.length > 0 && dynamicServices[0]._matched === true;
+      const cleanDynamicServices = dynamicServices.map(({ _matched, ...rest }) => rest);
+      const resolvedServiceName = firstHasMatch
+        ? (cleanDynamicServices[0].name || store.serviceName)
+        : (store.serviceName || cleanDynamicServices[0]?.name || null);
+      const resolvedServicePrice =
+        firstHasMatch && cleanDynamicServices[0].discountedPrice != null
+          ? Number(cleanDynamicServices[0].discountedPrice)
+          : (store.servicePrice != null
+              ? Number(store.servicePrice)
+              : (cleanDynamicServices.length > 0 && cleanDynamicServices[0].discountedPrice != null
+                  ? Number(cleanDynamicServices[0].discountedPrice)
+                  : null));
+
       return {
         id: store.id,
         salonName: store.name,
@@ -735,15 +880,21 @@ export const formatSalonList = ({
         logo: media.logo,
         images: media.images,
         salontype: store.store_type,
+        salonGender: formatSalonGender(store.services_provided_for, store.store_type),
         rating: Number(store.rating),
         reviewCount: Number(store.reviewCount),
         distance: distance,
         address: address,
         isPremium: Boolean(store.is_premium),
         isFavorite: Boolean(store.isFavorite),
-        serviceName: store.serviceName,
-        servicePrice: store.servicePrice ? Number(store.servicePrice) : null,
-        dynamicServices: buildDynamicServices(store.servicesList),
+        serviceName: resolvedServiceName,
+        servicePrice: resolvedServicePrice,
+        nextSlot: formatNextSlot(store),
+        ...(store.isOpen !== undefined && store.isOpen !== null
+          ? { isOpen: Boolean(store.isOpen) }
+          : {}),
+        dynamicServices: cleanDynamicServices,
+        offerBadge: buildOfferBadge(store.servicesList, pricingCtx),
         categories: store.categories ? store.categories.split(",") : [],
         languageCodes: store.languageCodes
           ? store.languageCodes.split(",")
@@ -804,7 +955,7 @@ export const formatTopSalons = ({
         isFavorite: Boolean(store.isFavorite),
         serviceName: store.serviceName,
         servicePrice: store.servicePrice ? Number(store.servicePrice) : null,
-        dynamicServices: buildDynamicServices(store.servicesList),
+        dynamicServices: buildDynamicServices(store.servicesList).map(({ _matched, ...rest }) => rest),
         categories: store.categories ? store.categories.split(",") : [],
         languageCodes: store.language_codes
           ? store.language_codes.split(",")
@@ -818,15 +969,28 @@ export function formatCouponResponse(coupons = []) {
   return coupons.map((coupon) => ({
     id: coupon.id,
     code: coupon.code,
-    // description: coupon.description,
+    description: coupon.description || null,
     discountType: coupon.discount_type,
     discountValue: Number(coupon.discount_value),
-    // minOrderValue: Number(coupon.min_order_value),
-    // maxDiscountAmount: Number(coupon.max_discount_amount),
-    // expiryDate: coupon.expiry_date,
-    // usageLimit: Number(coupon.usage_limit),
-    // usedCount: Number(coupon.used_count || 0)
+    expiryDate: coupon.end_date || null,
+    startDate: coupon.start_date || null,
+    usageLimit: Number(coupon.usage_limit || 0),
+    usedCount: Number(coupon.used_count || 0),
   }));
+}
+
+export function formatWelcomeOffer(coupon, validUntil) {
+  const isPercent = coupon.discount_type === "percentage";
+  const value = Number(coupon.discount_value);
+  return {
+    couponId: coupon.id,
+    code: coupon.code,
+    discountType: coupon.discount_type,
+    discountValue: value,
+    title: isPercent ? `Flat ${value}% off your first booking` : `Flat \u20B9${value} off your first booking`,
+    description: coupon.description || null,
+    validUntil: validUntil ? validUntil.toISOString() : null,
+  };
 }
 
 export function formatReviewListV2({ reviews, total, page, limit }) {

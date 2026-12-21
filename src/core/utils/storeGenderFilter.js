@@ -5,20 +5,27 @@
  * male   → men/male salons + unisex
  * female → women/female salons + unisex
  * unisex → only salons marked as Unisex
+ * male_only / female_only → that gender only, unisex salons excluded (Home "UNI SEX" toggle off)
  */
 function storeTypeColumn(column) {
     return `LOWER(TRIM(${column}))`;
 }
 
+// A store_type that names no gender ("Salon & Spa", "Spa", a blank) is open to
+// everyone, so it counts as unisex. Without this "Salon & Spa" salons vanished
+// whenever Male or Female was chosen.
+const GENDER_WORDS = "men|male|gents|women|female|ladies|woman|beauty parlo";
+
 function strictUnisexMatch(column) {
     const col = storeTypeColumn(column);
-    return `${col} IN ('unisex', 'unisex salon')`;
+    return `(${col} IN ('unisex', 'unisex salon') OR ${col} NOT REGEXP '${GENDER_WORDS}')`;
 }
 
 function maleTypeMatch(column) {
     const col = storeTypeColumn(column);
     return `(
-      ${col} IN ('unisex', 'unisex salon', 'male')
+      ${strictUnisexMatch(column)}
+      OR ${col} = 'male'
       OR ${col} REGEXP '^male( only)?$'
       OR (
         ${col} REGEXP 'men|gents|mens'
@@ -27,10 +34,19 @@ function maleTypeMatch(column) {
     )`;
 }
 
+function strictMaleTypeMatch(column) {
+    return `(${maleTypeMatch(column)} AND NOT ${strictUnisexMatch(column)})`;
+}
+
+function strictFemaleTypeMatch(column) {
+    return `(${femaleTypeMatch(column)} AND NOT ${strictUnisexMatch(column)})`;
+}
+
 function femaleTypeMatch(column) {
     const col = storeTypeColumn(column);
     return `(
-      ${col} IN ('unisex', 'unisex salon', 'female')
+      ${strictUnisexMatch(column)}
+      OR ${col} = 'female'
       OR ${col} REGEXP '^female( only)?$'
       OR ${col} REGEXP 'women|ladies|womens|woman'
       OR (
@@ -60,6 +76,14 @@ export function storeGenderWhereSql(column = "S.store_type", gender = null) {
 
     if (g === "unisex") {
         return `AND ${strictUnisexMatch(column)}`;
+    }
+
+    if (g === "male_only") {
+        return `AND ${strictMaleTypeMatch(column)}`;
+    }
+
+    if (g === "female_only") {
+        return `AND ${strictFemaleTypeMatch(column)}`;
     }
 
     return "";

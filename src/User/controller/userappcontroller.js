@@ -1,4 +1,5 @@
 import dotenv from "dotenv";
+import { withIdempotency } from "../../core/utils/idempotency.js";
 import { ApplicationResponse } from "../../core/inc/response/ApplicationResponse.js";
 import { ApplicationResult } from "../../core/result.js";
 import { userappmiddleware } from "../middleware/appmiddleware.js";
@@ -16,7 +17,7 @@ export const getprofile = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -36,7 +37,7 @@ export const getallstores = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -55,7 +56,7 @@ export const addfavourites = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -75,7 +76,7 @@ export const getfavourites = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -94,7 +95,7 @@ export const deletefavourites = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -115,7 +116,7 @@ export const addreview = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -134,7 +135,7 @@ export const getallreview = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -153,7 +154,7 @@ export const updaterating = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -172,7 +173,7 @@ export const deletereview = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -191,7 +192,7 @@ export const getinvitecode = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -210,7 +211,7 @@ export const verifyinvitecode = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -229,7 +230,7 @@ export const initiaterefund = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -248,7 +249,7 @@ export const updatebooking = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -267,7 +268,7 @@ export const gettransactions = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -286,13 +287,29 @@ export const getnotification = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
         res.status(response.status).json(response);
       });
     });
+};
+
+export const getNotificationsV2 = async (req, res) => {
+  try {
+    const data = await userappmiddleware.user.getnotification(req);
+    return res.status(200).json({
+      success: true,
+      message: "Notifications fetched successfully",
+      data,
+    });
+  } catch (error) {
+    return res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Failed to fetch notifications",
+    });
+  }
 };
 
 
@@ -306,7 +323,7 @@ export const getbanner = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -325,7 +342,7 @@ export const getstorebyid = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -344,7 +361,7 @@ export const getslotsbydate = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -363,7 +380,7 @@ export const addtocart = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -384,7 +401,7 @@ export const createorder = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -405,7 +422,7 @@ export const createInternalOrder = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -425,7 +442,7 @@ export const createRazorpayOrder = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -446,7 +463,7 @@ export const paymentsucssess = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -466,7 +483,7 @@ export const getallappoinments = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -486,7 +503,7 @@ export const getstorebycategory = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -506,7 +523,7 @@ export const getallcategory = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -527,7 +544,7 @@ export const deleteuser = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -547,7 +564,7 @@ export const topsaloons = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -568,7 +585,7 @@ export const getactiveactivecoupons = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -589,7 +606,7 @@ export const validatecoupon = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -612,7 +629,7 @@ export const getstorebysearch = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -634,7 +651,7 @@ export const getstorebyservices = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -654,7 +671,7 @@ export const create_order_wallet = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -675,7 +692,7 @@ export const getwalletamount = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -696,7 +713,7 @@ export const getnearbystores = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -718,7 +735,7 @@ export const addwallet = async (req, res) => {
         null,
         (response) => (statuscode = response.status)
       );
-      res.json({ status: statuscode, data: data });
+      res.json({ success: true, status: statuscode, data: data });
     })
     .catch((error) => {
       ApplicationResponse.error(error, null, (response) => {
@@ -786,7 +803,7 @@ export const getnearbystoresv2 = async (req, res) => {
       user: req.user || null
     });
 
-    res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=30');
+    res.set('Cache-Control', 'private, no-store');
     return res.status(200).json({
       success: true,
       data
@@ -820,7 +837,7 @@ export const getAllSalons = async (req, res) => {
   try {
     const startTime = Date.now();
 
-    let { page, limit, gender, category, lat, lng, search } = req.query;
+    let { page, limit, gender, category, lat, lng, search, sort, minRating, minPrice, maxPrice, hasOffers, maxDistance, openNow, serviceIds } = req.query;
 
     // Pagination validation
     const parsedPage = page ? Math.max(1, Number(page)) : 1;
@@ -845,27 +862,47 @@ export const getAllSalons = async (req, res) => {
     let genderFilter = null;
     if (gender) {
       const g = gender.toLowerCase();
-      if (g === "male" || g === "female" || g === "unisex") {
+      if (["male", "female", "unisex", "male_only", "female_only"].includes(g)) {
         genderFilter = g;
       } else {
         return res.status(400).json({ success: false, message: "Invalid gender" });
       }
     }
 
+    const rawCat = category != null ? String(category).trim() : "";
+    const parsedCategory =
+      rawCat && rawCat.toLowerCase() !== "all" && !isNaN(Number(rawCat))
+        ? Number(rawCat)
+        : null;
+
+    const parsedServiceIds = Array.isArray(serviceIds)
+      ? serviceIds.map((v) => String(v).trim()).filter(Boolean)
+      : (typeof serviceIds === "string" && serviceIds.trim() !== ""
+          ? serviceIds.split(",").map((v) => v.trim()).filter(Boolean)
+          : []);
+
     const result = await userappmiddleware.user.getAllSalons({
       page: parsedPage,
       limit: parsedLimit,
       gender: genderFilter,
-      category: category ? Number(category) : null,
+      category: parsedCategory,
       lat: parsedLat,
       lng: parsedLng,
       search: search || null,
-      userId: req.user?.id || null
+      userId: req.user?.id || null,
+      sort: ["distance", "rating", "price_asc", "price_desc", "earliest_slot"].includes(sort) ? sort : null,
+      minRating: minRating != null && minRating !== "" && !isNaN(Number(minRating)) ? Number(minRating) : null,
+      minPrice: minPrice != null && minPrice !== "" && !isNaN(Number(minPrice)) ? Number(minPrice) : null,
+      maxPrice: maxPrice != null && maxPrice !== "" && !isNaN(Number(maxPrice)) ? Number(maxPrice) : null,
+      hasOffers: hasOffers === true || hasOffers === "true",
+      maxDistance: maxDistance != null && maxDistance !== "" && !isNaN(Number(maxDistance)) && Number(maxDistance) > 0 ? Number(maxDistance) : null,
+      openNow: openNow === true || openNow === "true" || openNow === "1",
+      serviceIds: parsedServiceIds
     });
 
     // console.log(`Execution time: ${Date.now() - startTime}ms`);
 
-    res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=30');
+    res.set('Cache-Control', 'private, no-store');
     return res.status(200).json({
       success: true,
       pagination: result.pagination,
@@ -1000,7 +1037,7 @@ export const getTopSalons = async (req, res) => {
 
 
 
-    res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=30');
+    res.set('Cache-Control', 'private, no-store');
     return res.status(200).json({
       success: true,
       pagination: result.pagination,
@@ -1043,9 +1080,12 @@ export const toggleFavourite = async (req, res) => {
 export const getFavourites = async (req, res) => {
   try {
     const userId = req.user.id;
+    const rawLat = req.query.lat;
+    const rawLng = req.query.lng;
+    const lat = rawLat && !isNaN(Number(rawLat)) ? Number(rawLat) : null;
+    const lng = rawLng && !isNaN(Number(rawLng)) ? Number(rawLng) : null;
 
-
-    const result = await userappmiddleware.user.getFavourites(userId);
+    const result = await userappmiddleware.user.getFavourites(userId, { lat, lng });
 
     return res.status(200).json(result);
 
@@ -1157,7 +1197,35 @@ export const getStoresByServiceCategory = async (req, res) => {
   }
 };
 
+/**
+ * GET /v2/services/search?q=haircut&lat=...&lng=...&gender=male&category=Hair&page=1&limit=20
+ * Returns individual services matching the query with store info and distance.
+ */
+export const searchServices = async (req, res) => {
+  try {
+    const data = await userappmiddleware.user.searchServices(req);
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    return res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Internal Server Error",
+    });
+  }
+};
+
 // get active coupons version 2
+export const getWelcomeOfferV2 = async (req, res) => {
+  try {
+    const data = await userappmiddleware.user.getWelcomeOfferV2(req);
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    return res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Internal Server Error"
+    });
+  }
+};
+
 export const getactivecouponv2 = async (req, res) => {
   try {
     const data = await userappmiddleware.user.getactivecouponv2(req);
@@ -1308,6 +1376,33 @@ export const getStoreHolidaysV2 = async (req, res) => {
   }
 };
 
+export const getStoreSlotSummaryV2 = async (req, res) => {
+  try {
+    const { saloon_id, from, days } = req.query;
+    if (!saloon_id) {
+      return res.status(400).json({
+        success: false,
+        message: "saloon_id is required"
+      });
+    }
+    const data = await userappmiddleware.user.getStoreSlotSummaryV2(
+      saloon_id,
+      from,
+      days
+    );
+    return res.status(200).json({
+      success: true,
+      data
+    });
+  } catch (error) {
+    console.log("Error in getStoreSlotSummaryV2 controller:", error);
+    return res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Internal Server Error"
+    });
+  }
+};
+
 export const getGuestDetails = async (req, res) => {
   userappmiddleware.user.getGuestDetails(req.user)
     .then((data) => {
@@ -1403,16 +1498,25 @@ export const deleteUserV2 = async (req, res) => {
   }
 };
 
+// The error helpers (Error.BadRequest, ...) carry a `type`, not an HTTP status. Refusals the
+// caller can fix (slot full, coupon used up) must not be reported as 500 server faults.
+const ERROR_TYPE_STATUS = { ClientException: 400, NotFoundException: 404, ConflictException: 409 };
+const statusOf = (error) => error?.status || ERROR_TYPE_STATUS[error?.type] || 500;
+
 export const createOrderV2 = async (req, res) => {
   try {
-    const data = await userappmiddleware.user.createOrderV2(req);
+    // Optional header: a retry with the same key returns the original order, not a second one.
+    const data = await withIdempotency(
+      { scope: `createorder:${req.user?.id}`, key: req.get?.("idempotency-key") },
+      () => userappmiddleware.user.createOrderV2(req)
+    );
     return res.status(200).json({
       success: true,
       message: "Order created successfully",
       data
     });
   } catch (error) {
-    return res.status(error.status || 500).json({
+    return res.status(statusOf(error)).json({
       success: false,
       message: error.message || "Internal Server Error"
     });
@@ -1507,4 +1611,44 @@ export const userHeartbeat = async (req, res) => {
         res.status(response.status).json(response);
       });
     });
+};
+
+export const getBannerOffersV2 = async (req, res) => {
+  try {
+    const data = await userappmiddleware.user.getBannerOffersV2({
+      user: req.user || null,
+      body: { ...(req.query || {}), ...(req.body || {}) },
+    });
+    res.set("Cache-Control", "private, no-store");
+    return res.status(200).json({
+      success: true,
+      data,
+    });
+  } catch (error) {
+    console.error("getBannerOffersV2 error:", error);
+    return res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Failed to fetch banner offers",
+    });
+  }
+};
+
+export const getNearbyLocalitiesV2 = async (req, res) => {
+  try {
+    const data = await userappmiddleware.user.getNearbyLocalitiesV2({
+      user: req.user || null,
+      body: { ...(req.query || {}), ...(req.body || {}) },
+    });
+    res.set("Cache-Control", "private, max-age=60");
+    return res.status(200).json({
+      success: true,
+      data,
+    });
+  } catch (error) {
+    console.error("getNearbyLocalitiesV2 error:", error);
+    return res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Failed to fetch nearby localities",
+    });
+  }
 };
