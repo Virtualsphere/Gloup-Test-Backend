@@ -5,6 +5,10 @@ on:
     branches:
       - main
 
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
+
 jobs:
   deploy:
     name: Deploy to Production
@@ -18,6 +22,7 @@ jobs:
           username: avipa
           key: ${{ secrets.GCP_SSH_KEY }}
           # Fail the job if any remote command fails (including migrate / health).
+          command_timeout: 20m
           script_stop: true
           script: |
             set -euo pipefail
@@ -31,42 +36,7 @@ jobs:
             echo "Building and starting containers..."
             docker compose up -d --build
 
-            echo "Waiting for app container to accept exec..."
-            ready=0
-            for i in $(seq 1 60); do
-              if docker compose exec -T app true >/dev/null 2>&1; then
-                ready=1
-                break
-              fi
-              sleep 2
-            done
-            if [ "$ready" -ne 1 ]; then
-              echo "ERROR: app container not ready for exec"
-              docker compose ps
-              docker compose logs --tail=100 app || true
-              exit 1
-            fi
-
-            echo "Applying pending DB migrations (required for this release)..."
-            docker compose exec -T app node scripts/migrate.mjs up
-
-            echo "Migration status:"
-            docker compose exec -T app node scripts/migrate.mjs status
-
-            echo "Waiting for app health..."
-            healthy=0
-            for i in $(seq 1 40); do
-              if docker compose exec -T app node -e "fetch('http://127.0.0.1:5678/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then
-                healthy=1
-                break
-              fi
-              sleep 3
-            done
-            if [ "$healthy" -ne 1 ]; then
-              echo "ERROR: app health check failed after migrate"
-              docker compose logs --tail=120 app || true
-              exit 1
-            fi
+            bash scripts/verify-deployment.sh
 
             echo "Cleaning up old dangling images..."
             docker image prune -f
