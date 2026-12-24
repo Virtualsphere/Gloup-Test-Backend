@@ -240,7 +240,24 @@ export async function listCatalog(storeId, query = {}) {
     else sections.push({ title, services: [service] });
   }
 
+  const [store] = await connection.query(
+    "SELECT name, is_online FROM Store WHERE id = :storeId LIMIT 1",
+    { replacements: { storeId }, type: SELECT },
+  );
+  const salonName = (store?.name || "Your salon").trim();
+
   return {
+    // The list keeps the salon header of 6.1.
+    store: {
+      name: salonName,
+      initials:
+        salonName
+          .split(/\s+/)
+          .slice(0, 2)
+          .map((w) => w[0]?.toUpperCase() || "")
+          .join("") || "GL",
+      is_live: store?.is_online !== false,
+    },
     summary: {
       services_count: all.length,
       // 06B Offers is not built yet.
