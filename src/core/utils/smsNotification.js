@@ -128,12 +128,12 @@ export async function sendPartnerBookingSMS(data) {
  * gloup_user_booking WhatsApp template, with the same eight values in the
  * same order. Goes to the booking's customer phone (else the account phone).
  */
-export async function sendUserBookingSMS(data) {
+export async function sendUserBookingSMS(data, { onceKey, label } = {}) {
   const customerName = [data.user_firstname, data.user_lastname].filter(Boolean).join(" ") || "Customer";
   return sendFlowSMS({
-    label: `customer booking SMS (appointment ${data.id})`,
+    label: label || `customer booking SMS (appointment ${data.id})`,
     templateId: SMS_TEMPLATES.userBooking,
-    onceKey: `booking:${data.id}:user`,
+    onceKey: onceKey || `booking:${data.id}:user`,
     to: data.user_phone,
     vars: [
       customerName, // var1 customer name
@@ -145,6 +145,18 @@ export async function sendUserBookingSMS(data) {
       data.service_names, // var7 services
       formatPaymentStatus(data.payment_status), // var8 payment status
     ],
+  });
+}
+
+/**
+ * "New time slot" SMS after a reschedule. There is no separate DLT template for
+ * it, so it reuses the approved booking-confirmed one, which carries the date
+ * and time. Sent once per new slot (a second reschedule texts again).
+ */
+export async function sendUserRescheduledSMS(data) {
+  return sendUserBookingSMS(data, {
+    onceKey: `reschedule:${data.id}:${data.booking_date_fmt}:${data.booking_time_fmt}`,
+    label: `customer reschedule SMS (appointment ${data.id})`,
   });
 }
 

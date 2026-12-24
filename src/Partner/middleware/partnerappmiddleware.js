@@ -3549,6 +3549,48 @@ partnerappmiddleware.addstore = {
     return result;
   },
 
+  closeCheckV2: async ({ user }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    const today = await partnerDbController.app.getTodayBookingCountV2(user.id);
+    return {
+      can_close: today.count === 0,
+      today_bookings_count: today.count,
+      next_booking_label: today.first_booking_label,
+      last_booking_label: today.last_booking_label,
+    };
+  },
+
+  holidayRangeCheckV2: async ({ user, query }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    return await partnerDbController.app.getHolidayRangeConflictsV2(
+      user.id,
+      query?.from,
+      query?.to,
+    );
+  },
+
+  addHolidayRangeV2: async ({ user, body }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    return await partnerDbController.app.addHolidayRangeV2(user.id, {
+      from: body?.from,
+      to: body?.to,
+      reasonType: body?.reason_type,
+      note: body?.note,
+    });
+  },
+
+  listTutorialsV2: async ({ user }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    return await partnerDbController.app.listTutorialsV2(user.id);
+  },
+
+  markTutorialWatchedV2: async ({ user, params }) => {
+    if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
+    const id = Number(params?.id);
+    if (!Number.isInteger(id) || id <= 0) throw Error.BadRequest("Valid tutorial ID is required");
+    return await partnerDbController.app.markTutorialWatchedV2(user.id, id);
+  },
+
   checkInBookingV2: async ({ user, bookingId }) => {
     if (!user?.id) throw Error.AuthenticationFailed("Partner not authenticated");
     const id = Number(bookingId);

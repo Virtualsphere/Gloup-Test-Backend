@@ -2067,3 +2067,34 @@ export const markAlertsReadV2 = async (req, res) => {
     });
   }
 };
+
+// V2 handlers for Home & Alerts extras: close-check, closed-day ranges, tutorials.
+const v2Handler = (fn) => async (req, res) => {
+  try {
+    const data = await fn(req);
+    res.status(200).json({ success: true, data });
+  } catch (error) {
+    res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Something went wrong",
+      code: error.description?.code ?? undefined,
+      count: error.description?.count ?? undefined,
+    });
+  }
+};
+
+export const closeCheckV2 = v2Handler((req) =>
+  partnerappmiddleware.addstore.closeCheckV2({ user: req.user }),
+);
+export const holidayRangeCheckV2 = v2Handler((req) =>
+  partnerappmiddleware.addstore.holidayRangeCheckV2({ user: req.user, query: req.query }),
+);
+export const addHolidayRangeV2 = v2Handler((req) =>
+  partnerappmiddleware.addstore.addHolidayRangeV2({ user: req.user, body: req.body }),
+);
+export const listTutorialsV2 = v2Handler((req) =>
+  partnerappmiddleware.addstore.listTutorialsV2({ user: req.user }),
+);
+export const markTutorialWatchedV2 = v2Handler((req) =>
+  partnerappmiddleware.addstore.markTutorialWatchedV2({ user: req.user, params: req.params }),
+);
