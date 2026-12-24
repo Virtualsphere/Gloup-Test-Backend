@@ -15,6 +15,9 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const istToday = () => toIstDatePart(new Date());
 
+/** Payouts go out on Fridays (same rule as the Home dashboard). */
+const nextPayoutDay = () => "Fri";
+
 /**
  * The 4-digit PIN the customer sees in the GloUp app for this booking. This is
  * the same formula the user app API uses (appmiddleware service_pin), so the
@@ -82,6 +85,16 @@ const BOOKING_SQL = `
   LEFT JOIN Slots sl ON sl.id = a.slot_id
   LEFT JOIN User u ON u.id = a.user_id`;
 
+// Same rows plus whether that visit day's invoice has already been paid out.
+const BOOKING_WITH_PAYOUT_SQL =
+  BOOKING_SQL.replace(
+    "u.phone AS user_phone",
+    "u.phone AS user_phone, (ip.id IS NOT NULL) AS paid_out",
+  ) +
+  `
+  LEFT JOIN InvoicePayouts ip ON ip.store_id = a.store_id
+    AND ip.invoice_date = DATE(DATE_ADD(a.booking_date, INTERVAL 330 MINUTE))`;
+
 async function servicesFor(ids) {
   if (!ids.length) return new Map();
   const rows = await connection.query(
@@ -129,6 +142,7 @@ function summarize(r, services) {
     paid: r.payment_status === "paid" || r.payment_status === "success" || Number(r.amount || 0) > 0,
     completed_at: r.completed_at || null,
     reverted: Boolean(r.no_show_reverted_at),
+    paid_out: Boolean(Number(r.paid_out || 0)),
   };
 }
 
@@ -399,7 +413,7 @@ export async function completeService(storeId, bookingId) {
         timeZone: "Asia/Kolkata",
       }).toUpperCase(),
       finished_on_time: expected ? finishedAt.getTime() <= expected.getTime() + 5 * 60000 : true,
-      payout_label: payoutLabel.replace(",", ""),
+      payout_label: payoutLabel,
       today_done: Number(today?.cnt || 0),
       today_earned: Number(today?.total || 0),
     },
@@ -447,7 +461,7 @@ const withoutRow = (b) => {
 
 async function bookingsBetween(storeId, from, to) {
   const rows = await connection.query(
-    `${BOOKING_SQL}
+    `${BOOKING_WITH_PAYOUT_SQL}
      WHERE a.store_id = :storeId
        AND DATE(DATE_ADD(a.booking_date, INTERVAL 330 MINUTE)) BETWEEN :from AND :to
        AND a.status IN ('completed','cancelled','refunded')
@@ -485,6 +499,8 @@ export async function getHistory(storeId, { range, from, to, filter = "all", lim
     const revertUntil = b.state === "no_show" ? new Date(new Date(b._row.no_show_at).getTime() + NO_SHOW_REVERT_MS) : null;
     group.items.push({
       ...withoutRow(b),
+      payout_note:
+        b.state === "completed" ? (b.paid_out ? "paid out" : `in ${nextPayoutDay()} payout`) : null,
       note: revertUntil && Date.now() < revertUntil.getTime()
         ? `can revert till ${revertUntil.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: "Asia/Kolkata" }).toUpperCase()}`
         : null,
