@@ -2709,12 +2709,13 @@ WHERE S.status = 'active'
     maxPrice = null,
     hasOffers = false,
     openNow = false,
+    premium = false,
     serviceIds = []
   }) => {
     const normServiceIds = Array.isArray(serviceIds)
       ? serviceIds.map((v) => String(v).trim()).filter(Boolean).sort()
       : [];
-    const filterKey = `${sort}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}_${openNow ? 1 : 0}_${normServiceIds.join('-')}`;
+    const filterKey = `${sort}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}_${openNow ? 1 : 0}_${premium ? 1 : 0}_${normServiceIds.join('-')}`;
     const cacheKey = `nearby_v9_${parseFloat(latitude).toFixed(3)}_${parseFloat(longitude).toFixed(3)}_${gender||'all'}_${radius}_${limit}_${page}_${filterKey}`;
 
     // The cached value is shared by everyone near this spot: it holds no
@@ -2776,6 +2777,9 @@ WHERE S.status = 'active'
       }
       if (openNow) {
         filterSql += ` AND ${OPEN_NOW_EXISTS_SQL}`;
+      }
+      if (premium) {
+        filterSql += " AND S.is_premium = 1";
       }
       const filterCatIds = await resolveFilterServiceCategoryIds(normServiceIds);
       if (filterCatIds.length > 0) {
@@ -3002,7 +3006,7 @@ WHERE S.status = 'active'
       ? serviceIds.map((v) => String(v).trim()).filter(Boolean).sort()
       : [];
     const filterKey = `${sort ?? ''}_${minRating ?? ''}_${minPrice ?? ''}_${maxPrice ?? ''}_${hasOffers ? 1 : 0}_${maxDistance ?? ''}_${openNow ? 1 : 0}_${normServiceIds.join('-')}`;
-    const cacheKey = `salons_v16_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
+    const cacheKey = `salons_v17_${page}_${limit}_${gender||''}_${category||''}_${filterKey}_${lat ? parseFloat(lat).toFixed(3) : ''}_${lng ? parseFloat(lng).toFixed(3) : ''}`;
 
     // Shared cache without per-user data (see getNearbyStoresv2). Free-text
     // search keys are unbounded, so they bypass the cache instead of filling Redis.
@@ -3154,6 +3158,17 @@ WHERE S.status = 'active'
         distance: distanceOrder,
       }[sort] || distanceOrder;
 
+      // A salon whose own name matches the search ("flash" -> Flash Salon) comes
+      // first, whatever its distance; then the chosen order.
+      let finalOrder = orderSql;
+      if (searchTokens.length > 0 && (!sort || sort === "distance" || sort === "relevance")) {
+        replacements.searchPhrase = `%${escapeLikePattern(searchTokens.join(" "))}%`;
+        const allInName = searchTokens
+          .map((_, idx) => `S.name LIKE :searchTok_${idx} ESCAPE '!'`)
+          .join(" AND ");
+        finalOrder = `CASE WHEN S.name LIKE :searchPhrase ESCAPE '!' THEN 0 WHEN (${allInName}) THEN 1 ELSE 2 END, ${orderSql}`;
+      }
+
       const ratingJoin = `
     LEFT JOIN (
       SELECT store_id, AVG(rating) AS rating_avg, COUNT(id) AS review_count 
@@ -3292,7 +3307,7 @@ WHERE S.status = 'active'
 
     ${whereClause}
 
-    ORDER BY ${orderSql}
+    ORDER BY ${finalOrder}
 
     LIMIT :limit OFFSET :offset
     `;
@@ -4813,6 +4828,15 @@ END AS distance
           .join(" AND ");
       }
 
+      // Services whose own name has the whole phrase ("hair spa") come before
+      // ones that only share a word or sit in a matching category.
+      let nameRank = "";
+      if (searchTokens.length > 0) {
+        replacements.qPhrase = `%${escapeLikePattern(searchTokens.join(" "))}%`;
+        const allInName = searchTokens.map((_, idx) => `ss.service_name LIKE :qTok_${idx} ESCAPE '!'`).join(" AND ");
+        nameRank = `CASE WHEN ss.service_name LIKE :qPhrase ESCAPE '!' THEN 0 WHEN (${allInName}) THEN 1 ELSE 2 END,`;
+      }
+
       const sql = `
         SELECT
           ss.id AS service_id,
@@ -4849,7 +4873,7 @@ END AS distance
           ${paDedupClause}
           ${genderClause}
           ${categoryClause}
-        ORDER BY ${distanceOrder} ss.priority DESC, ss.amount ASC
+        ORDER BY ${nameRank} ${distanceOrder} ss.priority DESC, ss.amount ASC
         LIMIT :limit OFFSET :offset
       `;
 

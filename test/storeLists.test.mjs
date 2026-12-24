@@ -86,6 +86,16 @@ test("nearby: radius argument widens and narrows the result", async (t) => {
   assert.deepEqual((await names(30)).sort(), ["Close", "Twenty km"]);
 });
 
+test("nearby: the premium filter keeps only premium salons", async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  const gold = await mkStore("Gold Salon", 13.0827, 80.2707);
+  await mkStore("Plain Salon", 13.09, 80.28);
+  await M.Store.update({ is_premium: true }, { where: { id: gold.id } });
+  const names = async (premium) => (await controller.app.getNearbyStoresv2({ ...nearbyArgs(null), premium })).rawData.map((x) => x.name).sort();
+  assert.deepEqual(await names(false), ["Gold Salon", "Plain Salon"]);
+  assert.deepEqual(await names(true), ["Gold Salon"]);
+});
+
 test("slot summary: returns 14 days under ONLY_FULL_GROUP_BY and counts booked slots", async (t) => {
   if (skipReason) return t.skip(skipReason);
   const s = await mkStore("Slots Salon", 13.0827, 80.2707);
@@ -142,12 +152,12 @@ test("all-salons: favourites are per user, search is never cached, maxDistance f
   assert.equal(Number(flags(sa)["Near One"]), 1);
   assert.equal(Number(flags(sb)["Near One"]), 0);
   assert.equal(sa.totalRecords, 3);
-  const keys = await redis.keys("salons_v16_*");
+  const keys = await redis.keys("salons_v17_*");
   assert.equal(keys.length, 1);
   assert.ok(!(await redis.get(keys[0])).includes('"isFavorite":1'));
 
   await q(a.id, { search: "Near" });
-  assert.equal((await redis.keys("salons_v16_*")).length, 1, "search results are not cached");
+  assert.equal((await redis.keys("salons_v17_*")).length, 1, "search results are not cached");
 
   const near = await q(a.id, { maxDistance: 5 });
   assert.equal(near.totalRecords, 2);
@@ -168,6 +178,28 @@ test("all-salons search: every word must be in one service, or in the salon name
   assert.deepEqual(await q("glamour haircut"), ["Glamour"], "a salon-name word plus a service word in one service");
   assert.deepEqual(await q("spa"), ["Spa House", "Split Salon"]);
   assert.ok(named.id);
+});
+
+test("all-salons search: a salon whose name matches comes first, however far", async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  const near = await mkStore("Bodycraft", 13.0827, 80.2707);
+  const far = await mkStore("Flash Unisex Salon", 13.4, 80.6);
+  await M.StoreServices.create({ store_id: near.id, service_name: "Creative Colour/Flashes", amount: 100, discounted_amount: 100, status: "active", priority: 1 });
+  await M.StoreServices.create({ store_id: far.id, service_name: "Haircut", amount: 100, discounted_amount: 100, status: "active", priority: 1 });
+
+  const names = async (search) =>
+    (await controller.app.getAllSalons({ page: 1, limit: 10, lat: 13.0827, lng: 80.2707, search })).rawData.map((x) => x.name);
+  assert.deepEqual(await names("flash"), ["Flash Unisex Salon", "Bodycraft"]);
+});
+
+test("service search: services named for the whole phrase come before ones that only share a word", async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  const a = await mkStore("Aaa", 13.0827, 80.2707);
+  const b = await mkStore("Bbb", 13.5, 80.9);
+  await M.StoreServices.create({ store_id: a.id, service_name: "Short Hair Reborn", amount: 1199, discounted_amount: 1199, status: "active", priority: 5 });
+  await M.StoreServices.create({ store_id: b.id, service_name: "Hair Spa Premium", amount: 800, discounted_amount: 800, status: "active", priority: 1 });
+  const r = await controller.app.searchServices({ q: "hair spa", lat: 13.0827, lng: 80.2707, page: 1, limit: 10 });
+  assert.equal(r.services[0].service_name, "Hair Spa Premium");
 });
 
 test("gender filter: a store_type that names no gender (\"Salon & Spa\") is shown for Male, Female and Unisex", async (t) => {

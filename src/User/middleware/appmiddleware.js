@@ -12,7 +12,11 @@ import dotenv from "dotenv";
 import { addfavourites, deletereview, getwalletamount, initiaterefund, topsaloons } from "../controller/userappcontroller.js";
 import { connection } from "../../core/database/connection.js";
 import { Sequelize } from "sequelize";
-import { sendBookingConfirmedNotifications } from "../../core/utils/bookingNotifications.js";
+import {
+    sendBookingCancelledNotifications,
+    sendBookingConfirmedNotifications,
+    sendBookingRescheduledNotifications,
+} from "../../core/utils/bookingNotifications.js";
 import { creditUserWallet, debitUserWallet, debitUpToUserWallet, InsufficientFundsError } from "../../core/services/walletService.js";
 import { creditVerifiedTopUp, registerTopUpOrder, TopUpError } from "../../core/services/walletTopupService.js";
 import { verifyPayment } from "../../core/services/razorpayVerify.js";
@@ -549,6 +553,9 @@ userappmiddleware.user = {
                     throw Error.SomethingWentWrong();
                 }
 
+                // "Booking cancelled" WhatsApp + SMS + push (fire and forget).
+                void sendBookingCancelledNotifications(get_ordrer, body?.reason, { by: "user" });
+
                 // A wallet refund is instant (Help & support says so): credit it now
                 // instead of waiting for an admin. If it fails, the request stays
                 // open for the admin panel, as before.
@@ -568,6 +575,11 @@ userappmiddleware.user = {
                 const cancel_ortder = await userDbController.app.cancelorder(body, user.id);
                 if (!cancel_ortder) {
                     throw Error.SomethingWentWrong("could not cancel order")
+                }
+
+                // A paid booking cancelled without a refund still gets the cancelled message.
+                if (isPaidBooking(get_ordrer)) {
+                    void sendBookingCancelledNotifications(get_ordrer, body?.reason, { by: "user" });
                 }
 
                 return "Order cancelled successfully";
@@ -619,6 +631,9 @@ userappmiddleware.user = {
             if (!response) {
                 throw Error.SomethingWentWrong("could not update booking")
             }
+
+            // SMS + push with the new slot (fire and forget).
+            void sendBookingRescheduledNotifications(getbooking.id);
 
             return {
                 message: "Booking Updated Successfully",
@@ -2138,6 +2153,9 @@ userappmiddleware.user = {
 
                 if (item.appointment_status === "cancelled" || item.appointment_status === "Cancelled") {
                     item.status = "cancelled";
+                } else if (String(item.appointment_status || "").toLowerCase() === "completed") {
+                    // Marked completed (admin panel or partner): it is done whatever its slot time.
+                    item.status = "completed";
                 } else if (appointmentDateTime > today) {
                     item.status = "upcoming";
                 } else {
@@ -2832,7 +2850,7 @@ userappmiddleware.user = {
     },
 
     getnearbystoresv2: async ({ body, user }) => {
-        const { lat, lng, gender, page, limit, sort, minRating, minPrice, maxPrice, hasOffers, maxDistance, openNow, serviceIds } = body;
+        const { lat, lng, gender, page, limit, sort, minRating, minPrice, maxPrice, hasOffers, maxDistance, openNow, premium, serviceIds } = body;
 
         if (!lat || !lng) {
             throw Error.SomethingWentWrong("lat and lng are required");
@@ -2878,6 +2896,7 @@ userappmiddleware.user = {
                 maxPrice: maxPrice ?? null,
                 hasOffers: hasOffers === true || hasOffers === "true",
                 openNow: openNow === true || openNow === "true" || openNow === 1 || openNow === "1",
+                premium: premium === true || premium === "true",
                 serviceIds: parsedServiceIds
             }),
             getActiveCategoryDiscountsMap(),

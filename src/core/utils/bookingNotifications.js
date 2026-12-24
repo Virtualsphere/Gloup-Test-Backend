@@ -7,7 +7,8 @@ import {
     acquirePushDedupeLock,
     sendPushNotification,
 } from "./pushNotificationService.js";
-import { sendBookingCancelledWhatsApp } from "./whatsappNotification.js";
+import { getBookingWhatsAppPayload, sendBookingCancelledWhatsApp } from "./whatsappNotification.js";
+import { sendUserRescheduledSMS } from "./smsNotification.js";
 
 const BOOKING_LOG_TTL_SECONDS = 86400;
 
@@ -144,7 +145,7 @@ export async function sendBookingConfirmedNotifications(appointment) {
  * WhatsApp goes out regardless of push; push skips quietly when device/store
  * data is missing.
  */
-export async function sendBookingCancelledNotifications(appointment, reason) {
+export async function sendBookingCancelledNotifications(appointment, reason, { by = "salon" } = {}) {
     await sendBookingCancelledWhatsApp(appointment?.id);
 
     try {
@@ -172,7 +173,10 @@ export async function sendBookingCancelledNotifications(appointment, reason) {
         const userNotify = {
             token: [token],
             eventTitle: "Booking Cancelled",
-            eventDescription: `Your booking with ${store.name} was cancelled because the salon marked this day as a holiday.${reasonText}`,
+            eventDescription:
+                by === "user"
+                    ? `Your booking with ${store.name} has been cancelled.`
+                    : `Your booking with ${store.name} was cancelled because the salon marked this day as a holiday.${reasonText}`,
         };
 
         await addUserBookingLogIfNew(
@@ -193,6 +197,46 @@ export async function sendBookingCancelledNotifications(appointment, reason) {
     } catch (error) {
         console.warn(
             `[BookingNotify] Cancel notify failed for appointment ${appointment?.id}:`,
+            error?.message || error
+        );
+    }
+}
+
+/**
+ * After a customer reschedules: SMS with the new slot, plus a push. Never throws;
+ * a messaging failure must not undo the reschedule.
+ */
+export async function sendBookingRescheduledNotifications(appointmentId) {
+    try {
+        const data = await getBookingWhatsAppPayload(appointmentId);
+        if (!data) {
+            console.warn(`[BookingNotify] No booking data for rescheduled appointment ${appointmentId}`);
+            return;
+        }
+        await sendUserRescheduledSMS(data);
+
+        const appointment = await userDbController.Models.appointments.findOne({
+            where: { id: appointmentId },
+            raw: true,
+        });
+        if (!appointment?.user_id) return;
+        const userDevice = await userDbController.app.getdeviceId(appointment.user_id);
+        if (!userDevice?.device_id) return;
+        const token = await persistNormalizedUserToken(appointment.user_id, userDevice.device_id);
+        if (!token) return;
+
+        const when = [data.booking_date_fmt, data.booking_time_fmt].filter(Boolean).join(" at ");
+        await sendPushNotification({
+            dedupeKey: `booking:${appointmentId}:user:rescheduled:${when}`,
+            recipients: [{ token, user_id: appointment.user_id }],
+            title: "Booking rescheduled",
+            body: `Your booking with ${data.salon_name} is now ${when}.`,
+            collapseKey: `booking_${appointmentId}_user_reschedule`,
+            persistLogs: false,
+        });
+    } catch (error) {
+        console.warn(
+            `[BookingNotify] Reschedule notify failed for appointment ${appointmentId}:`,
             error?.message || error
         );
     }
