@@ -437,4 +437,10 @@ export async function getCloseRequest(storeId, id) {
   return requestStatus(row);
 }
 
+/** "9:00 AM": when the salon next opens by itself (from its working hours). */
+export async function reopenLabel(storeId) {
+  const w = await workingWindow(storeId);
+  return label12(w.open);
+}
+
 export const closeReasonOptions = () => ({ close: CLOSE_REASONS, emergency: EMERGENCY_REASONS });

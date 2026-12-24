@@ -7,6 +7,7 @@ import { NodeMailerfunction } from "../../core/utils/nodemailer.js";
 import bcrypt from "bcrypt";
 import dotenv from "dotenv";
 import { partnerDbController } from "../../core/database/Controller/partnerDbController.js";
+import { reopenLabel } from "../lifecycle/closureService.js";
 import {
   updateFormatSalonResponseV2,
   formatSalonDetailsV2,
@@ -3557,6 +3558,7 @@ partnerappmiddleware.addstore = {
       today_bookings_count: today.count,
       next_booking_label: today.first_booking_label,
       last_booking_label: today.last_booking_label,
+      reopen_label: await reopenLabel(user.id),
       // "No bookings left today after 1:00 PM" (04A.5)
       now_label: new Date()
         .toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: "Asia/Kolkata" })
