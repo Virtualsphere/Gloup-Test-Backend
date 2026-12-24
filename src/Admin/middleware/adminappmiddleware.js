@@ -20,7 +20,6 @@ import {
 } from "../../core/utils/excelParser.js";
 import {
     getLatestFcmToken,
-    uniqueTokenOnly,
 } from "../../core/utils/fcmTokenService.js";
 import {
     hashNotificationContent,
@@ -34,9 +33,7 @@ import {
 } from "../../core/utils/whatsappNotification.js"
 import {
     createPushTraceId,
-    findDuplicateTokens,
     logPushDebug,
-    summarizeRecipients,
 } from "../../core/utils/pushDebug.js";
 import { admin } from "../../core/database/models/Admin.js";
 import Razorpay from "razorpay";
@@ -45,6 +42,7 @@ import { deriveStoreTypeFromServiceNames } from "../../core/utils/storeGenderFil
 import redisClient from "../../core/database/redisClient.js";
 import { isWalletPaid } from "../../core/utils/refunds.js";
 import { RefundError, checkRazorpayRefund, refundToWallet, startRazorpayRefund } from "../../core/services/bookingRefundService.js";
+import { sendAdminNotification } from "../../core/services/adminNotificationService.js";
 
 dotenv.config();
 
@@ -246,6 +244,18 @@ Adminappmiddleware.app = {
             //////console.log("🚀 ~ getallnotification:async ~ error:", error)
             throw Error.SomethingWentWrong("Failed to fetch notifications");
         }
+    },
+    getScheduledNotifications: async () => {
+        return await adminDbController.app.getScheduledNotifications();
+    },
+    cancelScheduledNotification: async ({ body }) => {
+        const id = parseInt(body?.id, 10);
+        if (!id) throw Error.BadRequest("id is required");
+        const cancelled = await adminDbController.app.cancelScheduledNotification(id);
+        if (!cancelled) {
+            throw Error.BadRequest("This notification is no longer scheduled (already sent or cancelled)");
+        }
+        return { message: "Scheduled notification cancelled", id };
     },
     getLoyaltyStatusCounts: async () => {
         try {
@@ -635,274 +645,53 @@ Adminappmiddleware.app = {
                 imageUrl = uploaded.url;
             }
 
+            const sendFields = {
+                notification_type,
+                sent_to,
+                title,
+                description,
+                store_id,
+                loyaltyStatuses,
+                imageUrl,
+            };
+
             /* ------------------------------------------
-               Helper: Extract valid tokens safely
+               Scheduled: save it; the every-minute cron
+               sends it when scheduled_at arrives.
             -------------------------------------------*/
-            const extractTokens = (deviceField) => {
-                if (!deviceField) return [];
-
-                try {
-                    const tokens = Array.isArray(deviceField)
-                        ? deviceField
-                        : JSON.parse(deviceField);
-
-                    return tokens.filter(t => t);
-                } catch (err) {
-                    return [];
+            if (body.scheduled_at) {
+                const scheduledAt = new Date(body.scheduled_at);
+                if (Number.isNaN(scheduledAt.getTime())) {
+                    throw Error.BadRequest("Invalid schedule date and time");
                 }
-            };
-
-            /* ------------------------------------------
-               Helper: Send Firebase Notification
-            -------------------------------------------*/
-            const sendNotification = async (tokenObjects, notificationId, traceId) => {
-                if (!tokenObjects.length) return null;
-                return sendPushNotification({
-                    dedupeKey: `admin:${notificationId}`,
-                    rapidDedupeKey: `admin:rapid:broadcast:${hashNotificationContent(title, description)}:${sent_to || "all"}:${loyaltyStatusStored || "any"}`,
-                    recipients: tokenObjects,
-                    title,
-                    body: description,
-                    image: imageUrl || undefined,
-                    collapseKey: `admin_${notificationId}`,
-                    persistLogs: true,
-                    notificationOnly: true,
-                    debugTraceId: traceId,
-                    debugContext: `admin_broadcast:${sent_to}${loyaltyStatusStored ? `:loyalty:${loyaltyStatusStored}` : ""}`,
-                });
-            };
-            /* ------------------------------------------
-               Fetch Users & Partners Once
-            -------------------------------------------*/
-            const effectiveSentTo =
-                loyaltyStatuses.length > 0 ? "user" : sent_to;
-
-            const [users, partners] = await Promise.all([
-                loyaltyStatuses.length > 0
-                    ? adminDbController.app.getUsersByLoyaltyStatus(loyaltyStatuses)
-                    : adminDbController.app.getallusersdeviceId(),
-                loyaltyStatuses.length > 0
-                    ? Promise.resolve([])
-                    : adminDbController.app.getallpartnerdeviceId(),
-            ]);
-
-            if (loyaltyStatuses.length > 0 && (!users || users.length === 0)) {
-                throw Error.NotFound(
-                    `No active users found for loyalty_status: ${loyaltyStatusStored}`
-                );
-            }
-
-            let tokenArray = [];
-            let userLogs = [];
-            let partnerLogs = [];
-
-            /* ======================================================
-                              GENERAL NOTIFICATION
-            =======================================================*/
-            if (notification_type === "general") {
-
-            /* ------------------------------------------
-                STEP 1: Create Main Notification First
-                -------------------------------------------*/
-                const adminNotification = await adminDbController.app.addnotificationlogsadmin({
-                    store_id,
+                if (scheduledAt.getTime() <= Date.now()) {
+                    throw Error.BadRequest("Schedule time must be in the future");
+                }
+                if (!["general", "subscription"].includes(notification_type)) {
+                    throw Error.BadRequest("Invalid Notification Type");
+                }
+                if (notification_type === "subscription" && !store_id) {
+                    throw Error.BadRequest("Select a partner for a subscription notification");
+                }
+                const scheduled = await adminDbController.app.addScheduledNotification({
                     notification_type,
-                    sent_to: effectiveSentTo,
+                    sent_to: loyaltyStatuses.length > 0 ? "user" : sent_to,
+                    store_id: store_id || null,
                     loyalty_status: loyaltyStatusStored,
                     title,
                     description,
-                    date: new Date()
+                    image: imageUrl,
+                    scheduled_at: scheduledAt,
                 });
-
-                const notificationId = adminNotification.id;
-                const pushTraceId = createPushTraceId("broadcast");
-
-                logPushDebug(pushTraceId, "broadcast_start", {
-                    notificationId,
-                    sent_to: effectiveSentTo,
-                    loyalty_status: loyaltyStatusStored,
-                    notification_type,
-                    title: title?.slice(0, 80),
-                    activeUsersQueried: users.length,
-                    activePartnersQueried: partners.length,
-                });
-
-                const userTokenEntries = [];
-                const partnerTokenEntries = [];
-
-                if (effectiveSentTo === "all" || effectiveSentTo === "user") {
-                    users.forEach(userItem => {
-                        const token = getLatestFcmToken(userItem.device_id);
-                        if (token) {
-                            userTokenEntries.push({
-                                token,
-                                user_id: userItem?.dataValues?.user_id,
-                                partner_id: null,
-                                notification_id: notificationId
-                            });
-                        }
-
-                        userLogs.push({
-                            notification_id: notificationId,
-                            user_id: userItem?.dataValues?.user_id,
-                            image: imageUrl,
-                            title,
-                            description,
-                            status: "active",
-                            date: new Date(),
-                        });
-                    });
-                }
-
-                if (effectiveSentTo === "all" || effectiveSentTo === "store") {
-                    partners.forEach(partnerItem => {
-                        const token = getLatestFcmToken(partnerItem.deviceId);
-                        if (token) {
-                            partnerTokenEntries.push({
-                                token,
-                                user_id: null,
-                                partner_id: partnerItem?.dataValues?.store_id,
-                                notification_id: notificationId
-                            });
-                        }
-
-                        partnerLogs.push({
-                            notification_id: notificationId,
-                            partner_id: partnerItem?.dataValues?.store_id,
-                            image: imageUrl,
-                            title,
-                            description,
-                            status: "active",
-                            date: new Date(),
-                        });
-                    });
-                }
-
-                tokenArray = [...userTokenEntries, ...partnerTokenEntries];
-
-                const crossListDuplicates = findDuplicateTokens(
-                    userTokenEntries,
-                    partnerTokenEntries
-                );
-
-                //Remove Duplicate Tokens
-                const uniqueTokensMap = new Map();
-
-                tokenArray.forEach(item => {
-                    if (!uniqueTokensMap.has(item.token)) {
-                        uniqueTokensMap.set(item.token, item);
-                    }
-                });
-
-                const beforeUniqueCount = tokenArray.length;
-                tokenArray = uniqueTokenOnly(Array.from(uniqueTokensMap.values()));
-
-                logPushDebug(pushTraceId, "broadcast_tokens_built", {
-                    userTokensWithDevice: userTokenEntries.length,
-                    partnerTokensWithDevice: partnerTokenEntries.length,
-                    crossListDuplicateTokens: crossListDuplicates.length,
-                    crossListDuplicates: summarizeRecipients(crossListDuplicates),
-                    beforeUniqueCount,
-                    afterUniqueCount: tokenArray.length,
-                    finalRecipients: summarizeRecipients(tokenArray),
-                    inAppUserLogsToInsert: userLogs.length,
-                    inAppPartnerLogsToInsert: partnerLogs.length,
-                });
-
-                const pushResult = await sendNotification(
-                    tokenArray,
-                    notificationId,
-                    pushTraceId
-                );
-
-                logPushDebug(pushTraceId, "broadcast_push_finished", {
-                    pushResult: pushResult || { note: "no_tokens_sent" },
-                });
-
-                 /* ------------------------------------------
-                STEP 4: Save Logs
-                -------------------------------------------*/
-                if (userLogs.length)
-                    await userDbController.app.addnotificationlogs_1(userLogs);
-
-                if (partnerLogs.length)
-                    await userDbController.app.addnotificationlogspartner_1(partnerLogs);
-
                 return {
-                    message: "Notification Sent Successfully",
-                    notification_id: notificationId,
-                    loyalty_status: loyaltyStatusStored,
-                    recipients: {
-                        users: userLogs.length,
-                        partners: partnerLogs.length,
-                        push_tokens: tokenArray.length,
-                    },
+                    message: "Notification Scheduled Successfully",
+                    scheduled: true,
+                    scheduled_id: scheduled.id,
+                    scheduled_at: scheduled.scheduled_at,
                 };
             }
 
-            /* ======================================================
-                            SUBSCRIPTION NOTIFICATION
-            =======================================================*/
-            if (notification_type === "subscription") {
-
-                const subscription = await adminDbController.app.getactivesubs(body);
-
-                if (!subscription)
-                    return "There are no active subscription plans";
-
-                const start_date = new Date(subscription.start_date);
-                const end_date = new Date(subscription.end_date);
-
-                const count = await adminDbController.app
-                    .getactivesubscriptioncount(body, start_date, end_date);
-
-                if (count >= subscription.quantity)
-                    return "Notification Limit For This Store Already Reached";
-
-                const store = await adminDbController.app.getstorebyid(store_id);
-
-                const adminNotification =
-                    await adminDbController.app.addnotificationlogsadmin({
-                        store_id,
-                        notification_type,
-                        sent_to: "store",
-                        title,
-                        description,
-                        date: new Date(),
-                    });
-                const notificationId = adminNotification.id;
-                const pushTraceId = createPushTraceId("subscription");
-
-                users.forEach((userItem) => {
-                    const token = getLatestFcmToken(userItem.device_id);
-                    if (token) {
-                        tokenArray.push({
-                            token,
-                            user_id: userItem?.dataValues?.user_id,
-                            partner_id: null,
-                            notification_id: notificationId,
-                        });
-                    }
-
-                    userLogs.push({
-                        notification_id: notificationId,
-                        user_id: userItem?.dataValues?.user_id,
-                        image: store?.images ? JSON.parse(store.images) : null,
-                        title,
-                        description,
-                        status: "active",
-                        date: new Date(),
-                    });
-                });
-
-                await sendNotification(tokenArray, notificationId, pushTraceId);
-
-                await userDbController.app.addnotificationlogs_1(userLogs);
-
-                return "Notification Sent Successfully";
-            }
-
-            return "Invalid Notification Type";
+            return await sendAdminNotification(sendFields);
 
         } catch (error) {
             // Re-throw typed ApplicationErrors (BadRequest, NotFound, etc.)

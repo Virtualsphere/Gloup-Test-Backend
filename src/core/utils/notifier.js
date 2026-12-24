@@ -86,12 +86,27 @@ async function verifyFirebaseCredential() {
     }
 }
 
-async function sendMulticast(message) {
+// bodyByToken (optional): { token: text } to give each device its own
+// notification body; the rest of the message is shared. Same result shape.
+async function sendMulticast(message, bodyByToken = null) {
     if (fcmTransport === "fetch") {
-        return sendEachForMulticastViaHttpV1(message);
+        return sendEachForMulticastViaHttpV1(message, bodyByToken);
     }
 
     try {
+        if (bodyByToken) {
+            const { tokens, ...shared } = message;
+            return await firebaseAdmin.messaging().sendEach(
+                tokens.map((token) => ({
+                    ...shared,
+                    token,
+                    notification: {
+                        ...shared.notification,
+                        body: bodyByToken[token] ?? shared.notification?.body,
+                    },
+                }))
+            );
+        }
         return await firebaseAdmin.messaging().sendEachForMulticast(message);
     } catch (error) {
         if (
@@ -102,7 +117,7 @@ async function sendMulticast(message) {
                 "[FCM] Admin SDK send failed with auth error; retrying via fetch transport"
             );
             fcmTransport = "fetch";
-            return sendEachForMulticastViaHttpV1(message);
+            return sendEachForMulticastViaHttpV1(message, bodyByToken);
         }
         throw error;
     }
@@ -309,7 +324,7 @@ export const FirebaseService = {
                 },
             };
 
-            const response = await sendMulticast(message);
+            const response = await sendMulticast(message, body.eventDescriptionByToken || null);
 
             console.log("Success:", response.successCount);
             console.log("Failure:", response.failureCount);
