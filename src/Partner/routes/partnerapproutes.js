@@ -112,6 +112,7 @@ import {
   markAlertsReadV2,
 } from "../controller/partnerappcontroller.js";
 import { lifecycleRoutes } from "../lifecycle/lifecycleRoutes.js";
+import { catalogRoutes } from "../catalog/catalogRoutes.js";
 import { approutes } from "../../User/routes/userapproutes.js";
 import { partnerDbController } from "../../core/database/Controller/partnerDbController.js";
 
@@ -378,6 +379,7 @@ appRoutes.get("/v2/home-dashboard", partnerauthenticate, getHomeDashboardV2);
 appRoutes.patch("/v2/store-status", partnerauthenticate, updateStoreStatusV2);
 // Check-in now needs the customer's OTP: see src/Partner/lifecycle (POST /v2/bookings/:id/check-in)
 appRoutes.use("/v2", lifecycleRoutes);
+appRoutes.use("/v2", catalogRoutes);
 appRoutes.get("/v2/alerts", partnerauthenticate, getAlertsV2);
 appRoutes.patch("/v2/alerts/read", partnerauthenticate, markAlertsReadV2);
 appRoutes.get("/v2/store-status/close-check", partnerauthenticate, closeCheckV2);
