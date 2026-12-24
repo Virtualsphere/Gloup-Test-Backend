@@ -3,6 +3,18 @@
  * tests and formatters can evaluate dynamic tier / category discounts offline.
  */
 export function resolveDiscountedAmount(service, bookingCount, categoryDiscountPercent) {
+  const resolved = resolveWithoutOffer(service, bookingCount, categoryDiscountPercent);
+
+  // A live partner offer (06B) never raises a price: the lowest one wins.
+  const offer = Number(service?.offer_amount);
+  if (Number.isFinite(offer) && offer > 0) {
+    const best = resolved ?? Number(service?.amount);
+    return Number.isFinite(best) && best > 0 ? Math.min(best, offer) : offer;
+  }
+  return resolved;
+}
+
+function resolveWithoutOffer(service, bookingCount, categoryDiscountPercent) {
   if (categoryDiscountPercent != null && categoryDiscountPercent > 0) {
     const base = Number(service?.amount) || 0;
     return Number((base * (1 - categoryDiscountPercent / 100)).toFixed(2));

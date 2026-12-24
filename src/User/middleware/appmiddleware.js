@@ -29,6 +29,7 @@ import { formatNearbyStores, formatSalonList, formatTopSalons, formatSalonRespon
 import { broadcastNewBooking } from "../../core/utils/sseManager.js";
 import { sendBookingConfirmedWhatsApp } from "../../core/utils/whatsappNotification.js";
 import { resolveDiscountedAmount, getActiveCategoryDiscountsMap } from "../../core/utils/servicePricing.js";
+import { attachOfferPrices, countOfferView } from "../../core/utils/storeOffers.js";
 import {
     isCouponValidForContext,
     deduplicateCategoriesByName,
@@ -881,6 +882,9 @@ userappmiddleware.user = {
             const bookingCountForPricing = user?.paid_booking_count ?? null;
             if (Array.isArray(getservices)) {
                 const categoryDiscounts = await getActiveCategoryDiscountsMap();
+                // 06B: a live partner offer prices its services down.
+                await attachOfferPrices(getservices);
+                countOfferView(getservices[0]?.store_id);
                 getservices.forEach((item) => {
                     item.discounted_amount = resolveDiscountedAmount(
                         item,
@@ -1500,8 +1504,10 @@ userappmiddleware.user = {
             // so the subtotal calc below and the item-amount calc further down
             // both see the same already-resolved discounted_amount.
             const categoryDiscountsV2 = await getActiveCategoryDiscountsMap();
-            const resolvedDbServices = dbServices.map(s => {
-                const plain = s.get ? s.get({ plain: true }) : s;
+            const plainDbServices = await attachOfferPrices(
+                dbServices.map((s) => (s.get ? s.get({ plain: true }) : { ...s })),
+            );
+            const resolvedDbServices = plainDbServices.map(plain => {
                 return {
                     ...plain,
                     discounted_amount: resolveDiscountedAmount(
@@ -3258,6 +3264,7 @@ userappmiddleware.user = {
 
             const bookingCountForPricing = user?.paid_booking_count ?? null;
             const categoryDiscountsListing = await getActiveCategoryDiscountsMap();
+            if (Array.isArray(services)) await attachOfferPrices(services);
             const pricedServices = Array.isArray(services)
                 ? services.map((s) => ({
                     ...s,

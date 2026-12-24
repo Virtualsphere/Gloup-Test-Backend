@@ -1,6 +1,7 @@
 import { Sequelize } from "sequelize";
 import * as Error from "../../core/errors/ErrorConstant.js";
 import { connection } from "../../core/database/connection.js";
+import { loadOffers } from "../../core/utils/storeOffers.js";
 
 const SELECT = Sequelize.QueryTypes.SELECT;
 
@@ -211,7 +212,35 @@ export async function listCatalog(storeId, query = {}) {
     { replacements: { storeId }, type: SELECT },
   );
   const counts = await bookingCounts(storeId);
-  const all = rows.map((r) => serviceView(r, counts.get(Number(r.id)) || 0));
+  // 06B: services on a live offer show their offer price and badge.
+  const offerRows = await connection.query(
+    `SELECT os.service_id, os.offer_amount, o.id AS offer_id, o.title, o.status,
+            o.discount_type, o.discount_value
+     FROM StoreOfferServices os
+     INNER JOIN StoreOffers o ON o.id = os.offer_id
+     WHERE o.store_id = :storeId AND o.status IN ('live','paused')`,
+    { replacements: { storeId }, type: SELECT },
+  );
+  const offerByService = new Map(
+    offerRows.map((r) => [
+      Number(r.service_id),
+      {
+        id: Number(r.offer_id),
+        label: `Part of the offer “${r.title}”`,
+        title: r.title,
+        status: r.status,
+        price_label: inr(r.offer_amount),
+        discount_label:
+          r.discount_type === "percent"
+            ? `${Math.round(Number(r.discount_value))}% OFF`
+            : `${inr(r.discount_value)} OFF`,
+      },
+    ]),
+  );
+  const all = rows.map((r) => ({
+    ...serviceView(r, counts.get(Number(r.id)) || 0),
+    offer: offerByService.get(Number(r.id)) || null,
+  }));
 
   const chips = [];
   for (const service of all) {
@@ -260,8 +289,7 @@ export async function listCatalog(storeId, query = {}) {
     },
     summary: {
       services_count: all.length,
-      // 06B Offers is not built yet.
-      offers_count: 0,
+      offers_count: (await loadOffers([storeId], { ignoreWindow: true })).length,
     },
     chips: [{ id: null, label: "All", count: all.length }, ...chips],
     genders: [
