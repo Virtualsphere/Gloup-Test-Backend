@@ -26,6 +26,7 @@ import { error } from "shelljs";
 import logger from "../../utils/logger.js";
 import { logErrorToDB } from "../../utils/loggerDB.js";
 import { openRefundRequests } from "../../utils/refunds.js";
+import { getActiveClosure } from "../../../Partner/lifecycle/closureService.js";
 import { BANNER_ORDER, liveBannerWhere } from "../../utils/banners.js";
 import { uploadToS3, S3upload, deleteIfExists } from "../../utils/s3/s3Upload.js";
 import Razorpay from "razorpay";
@@ -5279,6 +5280,7 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
         storeId,
         todayIst,
       );
+      const activeClosure = await getActiveClosure(storeId);
       const effectiveShifts =
         Array.isArray(onboarding.shifts) && onboarding.shifts.length > 0
           ? onboarding.shifts
@@ -5494,7 +5496,9 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
         owner_name: (store.owner_name || "").trim() || salonName,
         salon_name: salonName,
         partner_code: onboarding.partner_code || `GLP-${100000 + Number(store.id)}`,
-        is_open: Boolean(store.is_online !== false && !closureInfo),
+        is_open: Boolean(store.is_online !== false && !closureInfo && !activeClosure),
+        // 04A: set while the partner has closed some hours and we are inside them.
+        closure: activeClosure,
         is_online: store.is_online !== false,
         today_hours_label: todayHoursLabel,
         unread_alerts_count: Number(unreadAlertsCount || 0),
@@ -5558,11 +5562,13 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
          LEFT JOIN Slots sl ON sl.id = a.slot_id
          WHERE a.store_id = :storeId
            AND a.status IN ('booked','confirmed')
-           AND DATE(DATE_ADD(a.booking_date, INTERVAL 330 MINUTE)) = :today`,
+           AND DATE(DATE_ADD(a.booking_date, INTERVAL 330 MINUTE)) = :today
+           AND (sl.\`from\` IS NULL OR sl.\`from\` >= :nowTime)`,
         {
           replacements: {
             storeId,
             today: new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10),
+            nowTime: new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(11, 19),
           },
           type: Sequelize.QueryTypes.SELECT,
         },

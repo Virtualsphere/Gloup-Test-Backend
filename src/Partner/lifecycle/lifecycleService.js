@@ -1,6 +1,7 @@
 import { Sequelize } from "sequelize";
 import * as Error from "../../core/errors/ErrorConstant.js";
 import { connection } from "../../core/database/connection.js";
+import { getClosuresForDate } from "./closureService.js";
 import {
   buildAppointmentDateTime,
   formatSlotTime,
@@ -207,16 +208,28 @@ export async function getCalendar(storeId, dateInput) {
   const startHour = Math.floor(Math.min(...shifts.map((s) => toMin(s.from))) / 60);
   const endHour = Math.ceil(Math.max(...shifts.map((s) => toMin(s.to))) / 60);
 
+  const dayClosures = await getClosuresForDate(storeId, date);
   const hourOf = new Map(rows.map((r) => [r.id, Number(formatSlotTime(r.slot_from)?.slice(0, 2))]));
   const hours = [];
   for (let h = startHour; h < endHour; h += 1) {
     const inShift = shifts.some((s) => toMin(s.from) <= h * 60 && h * 60 < toMin(s.to));
     const items = live.filter((b) => hourOf.get(b.id) === h);
+    // A partner-made closure (04A) greys the hour out unless it has a booking.
+    const closure = items.length
+      ? null
+      : dayClosures.find((c) => toMin(c.from) <= h * 60 && h * 60 < toMin(c.to));
     hours.push({
       hour: h,
       label: `${h % 12 === 0 ? 12 : h % 12} ${h >= 12 ? "PM" : "AM"}`,
-      status: holiday ? "closed" : !inShift ? "closed" : items.length ? "busy" : "free",
-      closed_reason: holiday ? holiday.reason || "Holiday" : !inShift ? "Break" : null,
+      status: holiday || closure ? "closed" : !inShift ? "closed" : items.length ? "busy" : "free",
+      closed_reason: closure
+        ? closure.reason_label
+        : holiday
+          ? holiday.reason || "Holiday"
+          : !inShift
+            ? "Break"
+            : null,
+      closure_id: closure ? closure.id : null,
       bookings: items.map((b) => b.id),
     });
   }
@@ -226,6 +239,7 @@ export async function getCalendar(storeId, dateInput) {
     day_label: `${weekdayShort(date)}, ${dayLabel(date)}`,
     is_today: date === istToday(),
     closed_reason: holiday ? holiday.reason || "Holiday" : null,
+    closures: dayClosures,
     counts,
     bookings: live,
     hours,

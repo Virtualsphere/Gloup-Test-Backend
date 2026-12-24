@@ -3557,6 +3557,10 @@ partnerappmiddleware.addstore = {
       today_bookings_count: today.count,
       next_booking_label: today.first_booking_label,
       last_booking_label: today.last_booking_label,
+      // "No bookings left today after 1:00 PM" (04A.5)
+      now_label: new Date()
+        .toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: "Asia/Kolkata" })
+        .toUpperCase(),
     };
   },
 
