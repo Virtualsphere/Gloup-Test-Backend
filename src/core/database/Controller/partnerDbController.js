@@ -5533,11 +5533,164 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
       if (!store) {
         throw Error.NotFound("Store not found");
       }
+      if (!isOpen) {
+        // 3.7: a salon with paid bookings today can't switch itself off.
+        const { count } = await partnerDbController.app.getTodayBookingCountV2(storeId);
+        if (count > 0) {
+          throw Error.BadRequest(
+            `${count} customers have booked for today and already paid in the GloUp app. Booked slots can't be closed from the app. Contact GloUp customer care.`,
+            { code: "BOOKINGS_EXIST", count },
+          );
+        }
+      }
       await Store.update(
         { is_online: Boolean(isOpen) },
         { where: { id: storeId } },
       );
       return { is_open: Boolean(isOpen) };
+    },
+
+    /** Paid bookings still to be served today (IST) - blocks closing the salon. */
+    getTodayBookingCountV2: async (storeId) => {
+      const [row] = await connection.query(
+        `SELECT COUNT(*) AS cnt, MIN(sl.\`from\`) AS first_from, MAX(sl.\`from\`) AS last_from
+         FROM appointments a
+         LEFT JOIN Slots sl ON sl.id = a.slot_id
+         WHERE a.store_id = :storeId
+           AND a.status IN ('booked','confirmed')
+           AND DATE(DATE_ADD(a.booking_date, INTERVAL 330 MINUTE)) = :today`,
+        {
+          replacements: {
+            storeId,
+            today: new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10),
+          },
+          type: Sequelize.QueryTypes.SELECT,
+        },
+      );
+      const label12 = (t) => {
+        const hhmm = formatSlotTime(t);
+        if (!hhmm) return null;
+        const [h, m] = hhmm.split(":").map(Number);
+        return `${h % 12 === 0 ? 12 : h % 12}:${String(m).padStart(2, "0")} ${h >= 12 ? "PM" : "AM"}`;
+      };
+      return {
+        count: Number(row?.cnt || 0),
+        first_booking_label: label12(row?.first_from),
+        last_booking_label: label12(row?.last_from),
+      };
+    },
+
+    // ── Closed days as a date range (Figma 3.4) ───────────────────────────
+    /** Bookings that clash with [from, to] (inclusive), grouped by day. */
+    getHolidayRangeConflictsV2: async (storeId, from, to) => {
+      const fromDate = assertDateOnly(from, "from");
+      const toDate = assertDateOnly(to, "to");
+      if (toDate < fromDate) throw Error.BadRequest("'to' must not be before 'from'");
+      const rows = await connection.query(
+        `SELECT DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) AS day, COUNT(*) AS cnt
+         FROM appointments
+         WHERE store_id = :storeId
+           AND status IN ('booked','confirmed')
+           AND DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) BETWEEN :fromDate AND :toDate
+         GROUP BY day
+         ORDER BY day`,
+        { replacements: { storeId, fromDate, toDate }, type: Sequelize.QueryTypes.SELECT },
+      );
+      const days = rows.map((r) => ({
+        date: r.day instanceof Date ? r.day.toISOString().slice(0, 10) : String(r.day).slice(0, 10),
+        bookings: Number(r.cnt),
+      }));
+      return {
+        from: fromDate,
+        to: toDate,
+        booking_count: days.reduce((sum, d) => sum + d.bookings, 0),
+        days,
+      };
+    },
+
+    addHolidayRangeV2: async (storeId, { from, to, reasonType, note }) => {
+      const reasons = {
+        festival: "Festival",
+        family_function: "Family function",
+        renovation: "Renovation",
+        other: "Other",
+      };
+      const label = reasons[String(reasonType || "").toLowerCase()];
+      if (!label) {
+        throw Error.BadRequest("reason_type must be festival, family_function, renovation or other");
+      }
+      const conflicts = await partnerDbController.app.getHolidayRangeConflictsV2(storeId, from, to);
+      const today = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+      if (conflicts.from < today) throw Error.BadRequest("Cannot mark past dates as closed");
+      const spanDays = Math.round((Date.parse(conflicts.to) - Date.parse(conflicts.from)) / 86400000) + 1;
+      if (spanDays > 90) throw Error.BadRequest("Closed days can span at most 90 days");
+      if (conflicts.booking_count > 0) {
+        throw Error.BadRequest(
+          `${conflicts.booking_count} bookings fall on these days. Days with bookings can't be closed. Pick days without bookings, or contact GloUp support in an emergency.`,
+          { code: "BOOKINGS_EXIST", count: conflicts.booking_count },
+        );
+      }
+      const cleanNote = String(note || "").trim().slice(0, 120);
+      const reason = cleanNote ? `${label}: ${cleanNote}` : label;
+      const created = [];
+      for (let i = 0; i < spanDays; i += 1) {
+        const date = new Date(Date.parse(conflicts.from) + i * 86400000).toISOString().slice(0, 10);
+        const existing = await partnerDbController.Models.StoreHolidays.findOne({
+          where: { store_id: storeId, holiday_date: date },
+        });
+        if (existing) {
+          existing.reason = reason;
+          existing.updated_at = new Date();
+          await existing.save();
+        } else {
+          await partnerDbController.Models.StoreHolidays.create({
+            store_id: storeId,
+            holiday_date: date,
+            reason,
+            created_at: new Date(),
+            updated_at: new Date(),
+          });
+        }
+        created.push(date);
+      }
+      return { from: conflicts.from, to: conflicts.to, reason, days: created };
+    },
+
+    // ── Tutorial videos (Figma 3.6) ───────────────────────────────────────
+    listTutorialsV2: async (storeId) => {
+      const rows = await connection.query(
+        `SELECT t.id, t.title, t.duration_seconds, t.video_url, t.thumbnail_url,
+                (v.partner_id IS NOT NULL) AS watched
+         FROM PartnerTutorials t
+         LEFT JOIN PartnerTutorialViews v ON v.tutorial_id = t.id AND v.partner_id = :storeId
+         WHERE t.is_active = 1
+         ORDER BY t.sort_order ASC, t.id ASC`,
+        { replacements: { storeId }, type: Sequelize.QueryTypes.SELECT },
+      );
+      return {
+        items: rows.map((r) => ({
+          id: r.id,
+          title: r.title,
+          duration_seconds: Number(r.duration_seconds || 0),
+          video_url: r.video_url || null,
+          thumbnail_url: r.thumbnail_url || null,
+          watched: Boolean(Number(r.watched)),
+        })),
+      };
+    },
+
+    markTutorialWatchedV2: async (storeId, tutorialId) => {
+      const [exists] = await connection.query(
+        "SELECT id FROM PartnerTutorials WHERE id = :tutorialId AND is_active = 1",
+        { replacements: { tutorialId }, type: Sequelize.QueryTypes.SELECT },
+      );
+      if (!exists) throw Error.NotFound("Tutorial not found");
+      await connection.query(
+        `INSERT IGNORE INTO PartnerTutorialViews (partner_id, tutorial_id, watched_at)
+         VALUES (:storeId, :tutorialId, NOW())`,
+        { replacements: { storeId, tutorialId }, type: Sequelize.QueryTypes.INSERT },
+      );
+      return { id: tutorialId, watched: true };
     },
 
     checkInBookingV2: async (storeId, appointmentId) => {

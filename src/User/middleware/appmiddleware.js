@@ -14,6 +14,7 @@ import { connection } from "../../core/database/connection.js";
 import { Sequelize } from "sequelize";
 import {
     sendBookingCancelledNotifications,
+    sendPartnerBookingCancelledAlert,
     sendBookingConfirmedNotifications,
     sendBookingRescheduledNotifications,
 } from "../../core/utils/bookingNotifications.js";
@@ -555,6 +556,7 @@ userappmiddleware.user = {
 
                 // "Booking cancelled" WhatsApp + SMS + push (fire and forget).
                 void sendBookingCancelledNotifications(get_ordrer, body?.reason, { by: "user" });
+                void sendPartnerBookingCancelledAlert(get_ordrer, { refunded: true });
 
                 // A wallet refund is instant (Help & support says so): credit it now
                 // instead of waiting for an admin. If it fails, the request stays
@@ -580,6 +582,7 @@ userappmiddleware.user = {
                 // A paid booking cancelled without a refund still gets the cancelled message.
                 if (isPaidBooking(get_ordrer)) {
                     void sendBookingCancelledNotifications(get_ordrer, body?.reason, { by: "user" });
+                    void sendPartnerBookingCancelledAlert(get_ordrer, { refunded: false });
                 }
 
                 return "Order cancelled successfully";

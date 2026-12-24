@@ -96,6 +96,11 @@ import {
   removeWeeklyHoliday,
   downloadDailyInvoice,
   downloadMonthlyInvoice,
+  closeCheckV2,
+  holidayRangeCheckV2,
+  addHolidayRangeV2,
+  listTutorialsV2,
+  markTutorialWatchedV2,
   getOnboardingStateV2,
   saveOnboardingDraftV2,
   uploadOnboardingMediaV2,
@@ -374,3 +379,8 @@ appRoutes.patch("/v2/store-status", partnerauthenticate, updateStoreStatusV2);
 appRoutes.patch("/v2/bookings/:id/check-in", partnerauthenticate, checkInBookingV2);
 appRoutes.get("/v2/alerts", partnerauthenticate, getAlertsV2);
 appRoutes.patch("/v2/alerts/read", partnerauthenticate, markAlertsReadV2);
+appRoutes.get("/v2/store-status/close-check", partnerauthenticate, closeCheckV2);
+appRoutes.get("/v2/holidays/range/check", partnerauthenticate, holidayRangeCheckV2);
+appRoutes.post("/v2/holidays/range", partnerauthenticate, addHolidayRangeV2);
+appRoutes.get("/v2/tutorials", partnerauthenticate, listTutorialsV2);
+appRoutes.post("/v2/tutorials/:id/watched", partnerauthenticate, markTutorialWatchedV2);
