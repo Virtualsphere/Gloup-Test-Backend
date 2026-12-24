@@ -16,6 +16,17 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const istToday = () => toIstDatePart(new Date());
 
+/** Minutes since midnight in IST. */
+const istNowMinutes = () => {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date());
+  return Number(parts.find((p) => p.type === "hour").value) * 60 + Number(parts.find((p) => p.type === "minute").value);
+};
+
 /** Payouts go out on Fridays (same rule as the Home dashboard). */
 const nextPayoutDay = () => "Fri";
 
@@ -230,6 +241,8 @@ export async function getCalendar(storeId, dateInput) {
             ? "Break"
             : null,
       closure_id: closure ? closure.id : null,
+      // already over today: can't be closed any more
+      is_past: date === istToday() && (h + 1) * 60 <= istNowMinutes(),
       bookings: items.map((b) => b.id),
     });
   }
