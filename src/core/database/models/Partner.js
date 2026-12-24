@@ -366,6 +366,11 @@ StoreServices.init({
     type: DataTypes.STRING,
     allowNull: true,
   },
+  // Optional text about the service, entered from the admin panel.
+  description: {
+    type: DataTypes.TEXT,
+    allowNull: true,
+  },
   store_id: {
     type: DataTypes.BIGINT,
     allowNull: true,

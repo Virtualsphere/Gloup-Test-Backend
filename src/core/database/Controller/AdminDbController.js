@@ -439,8 +439,8 @@ const ITEM_GMV_SQL = `((${ITEM_INVOICE_VALUE_SQL}) * ${PAID_SHARE_SQL})`;
 const MONTHLY_REPORT_SORTS = {
   bookings_desc: "COALESCE(b.total_bookings, 0) DESC, s.name ASC",
   bookings_asc: "COALESCE(b.total_bookings, 0) ASC, s.name ASC",
-  paid_in_desc: "COALESCE(g.gross, 0) DESC, s.name ASC",
-  paid_in_asc: "COALESCE(g.gross, 0) ASC, s.name ASC",
+  paid_in_desc: "COALESCE(pi.paid_in, 0) DESC, s.name ASC",
+  paid_in_asc: "COALESCE(pi.paid_in, 0) ASC, s.name ASC",
   rating_desc: "r.average_rating IS NULL, r.average_rating DESC, r.review_count DESC, s.name ASC",
   name_asc: "s.name ASC, base.store_id ASC",
 };
@@ -501,6 +501,17 @@ const MONTHLY_ITEMS_SQL = `
   LEFT JOIN StoreServices ss ON ai.service_id = ss.id
   LEFT JOIN Combo cb ON ai.combo_id = cb.id
   WHERE a.booking_date >= :fromDate AND a.booking_date < :toEnd AND a.status NOT IN ('cancelled', 'refunded')
+  GROUP BY a.store_id`;
+// Amount paid in per salon: what customers paid through Razorpay for the
+// month's visits - the Invoices & Payouts page's rule (RAZORPAY_RECEIVED_DAYS_SQL),
+// so both pages show the same "Total Amount Paid In".
+const MONTHLY_PAID_IN_SQL = `
+  SELECT a.store_id, COALESCE(SUM(${RAZORPAY_PAID_SQL}), 0) AS paid_in
+  FROM appointments a
+  WHERE a.booking_date >= :fromDate AND a.booking_date < :toEnd
+    AND a.payment_status IN ${PAID_PAYMENT_SQL}
+    AND a.status <> 'refunded'
+    AND a.payment_id IS NOT NULL AND a.payment_id <> ''
   GROUP BY a.store_id`;
 const MONTHLY_PAYOUTS_SQL = `
   SELECT store_id, COALESCE(SUM(amount), 0) AS payout,
@@ -5385,6 +5396,7 @@ New Customers: ${result.new_customers_percentage || 0}%, Returning Customers: ${
 
       const store = await adminDbController.Models.StoreServices.create({
         service_name: data.service_name,
+        description: typeof data.description === "string" && data.description.trim() ? data.description.trim() : null,
         store_id: Number(data.store_id),
         amount: Number(data.amount),
         discounted_amount: Number(data.discounted_amount),
@@ -5536,6 +5548,7 @@ New Customers: ${result.new_customers_percentage || 0}%, Returning Customers: ${
     try {
       const store = await adminDbController.Models.StoreServices.update({
         service_name: data.service_name,
+        description: typeof data.description === "string" && data.description.trim() ? data.description.trim() : null,
         store_id: data.store_id,
         amount: data.amount,
         discounted_amount: data.discounted_amount,
@@ -9024,7 +9037,7 @@ verifypartnerdetails: async (data) => {
         replacements: { ...replacements, ...extra },
         type: Sequelize.QueryTypes.SELECT,
       });
-    const [[bookings], [items], [payouts], [partners], [customers]] = await Promise.all([
+    const [[bookings], [items], [payouts], [partners], [customers], [paidIn]] = await Promise.all([
       run(`
         SELECT COALESCE(SUM(total_bookings), 0) AS total_bookings, COALESCE(SUM(completed), 0) AS completed,
                COALESCE(SUM(cancelled), 0) AS cancelled, COALESCE(SUM(active_bookings), 0) AS active_bookings,
@@ -9050,6 +9063,7 @@ verifypartnerdetails: async (data) => {
           WHERE ${ACTIVE_BOOKING_SQL}
           GROUP BY a.user_id
         ) f ON f.user_id = m.user_id`),
+      run(`SELECT COALESCE(SUM(paid_in), 0) AS paid_in FROM (${MONTHLY_PAID_IN_SQL}) pi`),
     ]);
 
     const num = (v) => Number(v) || 0;
@@ -9070,6 +9084,7 @@ verifypartnerdetails: async (data) => {
       active_bookings: active,
       avg_bookings_per_partner: partnerCount ? Number((num(bookings.total_bookings) / partnerCount).toFixed(2)) : null,
       gross: money(items.gross),
+      paid_in: money(paidIn.paid_in),
       orders: num(items.orders),
       gst: money(bookings.gst),
       platform_fee_total: money(bookings.platform_fee),
@@ -9162,6 +9177,7 @@ verifypartnerdetails: async (data) => {
         LEFT JOIN PartnerAddress pa ON pa.id = s.address_id
         LEFT JOIN (${MONTHLY_BOOKINGS_SQL}) b ON b.store_id = base.store_id
         LEFT JOIN (${MONTHLY_ITEMS_SQL}) g ON g.store_id = base.store_id
+        LEFT JOIN (${MONTHLY_PAID_IN_SQL}) pi ON pi.store_id = base.store_id
         LEFT JOIN (${MONTHLY_PAYOUTS_SQL}) p ON p.store_id = base.store_id
         LEFT JOIN (
           SELECT store_id, ROUND(AVG(rating), 1) AS average_rating, COUNT(*) AS review_count
@@ -9179,7 +9195,7 @@ verifypartnerdetails: async (data) => {
                  s.status AS store_status,
                  pa.area, pa.city, pa.state,
                  b.total_bookings, b.completed, b.cancelled, b.active_bookings, b.gst, b.platform_fee, b.customers, b.last_booking,
-                 g.gross, g.orders, g.cac_spend, g.cac_bookings,
+                 g.gross, g.orders, g.cac_spend, g.cac_bookings, pi.paid_in,
                  p.payout, p.subscription_deducted, p.payouts,
                  r.average_rating, r.review_count
           ${fromSql}
@@ -9227,6 +9243,7 @@ verifypartnerdetails: async (data) => {
             active_bookings: active,
             customers: num(r.customers),
             gross: money(r.gross),
+            paid_in: money(r.paid_in),
             orders,
             payout: money(r.payout),
             payouts: num(r.payouts),
