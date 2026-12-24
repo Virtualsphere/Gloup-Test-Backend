@@ -250,6 +250,10 @@ export async function deliverMulticastPush({
         const chunkIndex = Math.floor(i / chunkSize) + 1;
         const chunk = uniqueTokenOnly(tokenObjects.slice(i, i + chunkSize));
         const tokenList = chunk.map((obj) => obj.token);
+        // Personalised sends (e.g. "Hi Rahul, ...") carry their own text per token.
+        const descriptionByToken = chunk.some((obj) => obj.description != null)
+            ? Object.fromEntries(chunk.map((obj) => [obj.token, obj.description ?? description]))
+            : null;
 
         logPushDebug(debugTraceId, "multicast_chunk", {
             chunkIndex,
@@ -263,6 +267,7 @@ export async function deliverMulticastPush({
                 token: tokenList,
                 eventTitle: title,
                 eventDescription: description,
+                eventDescriptionByToken: descriptionByToken,
                 image,
                 collapseKey,
                 screen,
@@ -322,7 +327,7 @@ export async function deliverMulticastPush({
                     partner_id: currentObj.partner_id,
                     notification_id: currentObj.notification_id,
                     title,
-                    description,
+                    description: currentObj.description ?? description,
                     date: istDate,
                 });
             }

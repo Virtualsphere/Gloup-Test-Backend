@@ -323,6 +323,36 @@ Adminnotificationlogs.init({
   freezeTableName: true,
 })
 
+// A notification the admin scheduled for later. The every-minute cron sends it
+// when scheduled_at arrives (see core/services/adminNotificationService.js).
+class ScheduledAdminNotifications extends Model { }
+
+ScheduledAdminNotifications.init({
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true, allowNull: false },
+  notification_type: { type: DataTypes.STRING(20), allowNull: false },
+  sent_to: { type: DataTypes.STRING(20), allowNull: true },
+  store_id: { type: DataTypes.BIGINT, allowNull: true },
+  loyalty_status: { type: DataTypes.STRING(100), allowNull: true },
+  title: { type: DataTypes.STRING, allowNull: true },
+  description: { type: DataTypes.TEXT("long"), allowNull: true },
+  image: { type: DataTypes.STRING(1024), allowNull: true },
+  scheduled_at: { type: DataTypes.DATE, allowNull: false },
+  status: {
+    type: DataTypes.ENUM("scheduled", "sending", "sent", "failed", "cancelled"),
+    allowNull: false,
+    defaultValue: "scheduled",
+  },
+  notification_id: { type: DataTypes.INTEGER, allowNull: true },
+  result_message: { type: DataTypes.TEXT, allowNull: true },
+  sent_at: { type: DataTypes.DATE, allowNull: true },
+  cancelled_at: { type: DataTypes.DATE, allowNull: true },
+  created_at: { type: DataTypes.DATE, allowNull: false, defaultValue: DataTypes.NOW },
+}, {
+  sequelize: connection,
+  timestamps: false,
+  freezeTableName: true,
+});
+
 class FailedNotificationTokens extends Model { }
 
 FailedNotificationTokens.init({
@@ -534,4 +564,4 @@ review_replies.init({
   timestamps: false,
 });
 
-export { SettlementLogs, StoreWallet, StoreSubscription, Banner, category, SubscriptionPlans, Location, admin, adminSession, Adminnotificationlogs, Coupons, SentNotificationDevices, FailedNotificationTokens, ErrorLogs, AdminSettings, review_replies };
+export { SettlementLogs, StoreWallet, StoreSubscription, Banner, category, SubscriptionPlans, Location, admin, adminSession, Adminnotificationlogs, ScheduledAdminNotifications, Coupons, SentNotificationDevices, FailedNotificationTokens, ErrorLogs, AdminSettings, review_replies };

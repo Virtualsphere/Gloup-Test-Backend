@@ -782,6 +782,44 @@ export const sendTargetedNotification = async (req, res) => {
         });
 }
 
+export const getScheduledNotifications = async(req, res) => {
+    Adminappmiddleware.app.getScheduledNotifications(req)
+        .then((data) => {
+            const response = ApplicationResult.forCreated();
+            var statuscode = 0;
+            ApplicationResponse.success(
+                response,
+                null,
+                (response) => (statuscode = response.status)
+            );
+            res.json({ status: statuscode, data: data });
+        })
+        .catch((error) => {
+            ApplicationResponse.error(error, null, (response) => {
+                res.status(response.status).json(response);
+            });
+        });
+};
+
+export const cancelScheduledNotification = async(req, res) => {
+    Adminappmiddleware.app.cancelScheduledNotification(req)
+        .then((data) => {
+            const response = ApplicationResult.forCreated();
+            var statuscode = 0;
+            ApplicationResponse.success(
+                response,
+                null,
+                (response) => (statuscode = response.status)
+            );
+            res.json({ status: statuscode, data: data });
+        })
+        .catch((error) => {
+            ApplicationResponse.error(error, null, (response) => {
+                res.status(response.status).json(response);
+            });
+        });
+};
+
 export const getallnotification = async(req, res) => {
     Adminappmiddleware.app.getallnotification(req)
         .then((data) => {
