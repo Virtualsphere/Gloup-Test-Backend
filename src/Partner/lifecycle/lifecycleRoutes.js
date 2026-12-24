@@ -2,6 +2,7 @@ import { Router } from "express";
 import { partnerauthenticate } from "../controller/partnerauthcontroller.js";
 import * as lifecycle from "./lifecycleService.js";
 import * as closures from "./closureService.js";
+import * as cancels from "./cancelService.js";
 
 /**
  * Partner app 04 Appointment Lifecycle. Every route is scoped to the logged-in
@@ -61,7 +62,19 @@ lifecycleRoutes.post("/bookings/:id/start", partnerauthenticate, handle((req) =>
 lifecycleRoutes.post("/bookings/:id/undo-start", partnerauthenticate, handle((req) => lifecycle.undoStart(storeId(req), bookingId(req))));
 lifecycleRoutes.post("/bookings/:id/complete", partnerauthenticate, handle((req) => lifecycle.completeService(storeId(req), bookingId(req))));
 lifecycleRoutes.post("/bookings/:id/no-show", partnerauthenticate, handle((req) => lifecycle.markNoShow(storeId(req), bookingId(req))));
-lifecycleRoutes.post("/bookings/:id/revert-no-show", partnerauthenticate, handle((req) => lifecycle.revertNoShow(storeId(req), bookingId(req))));
+lifecycleRoutes.post("/bookings/:id/revert-no-show", partnerauthenticate, handle((req) => lifecycle.revertNoShow(storeId(req), bookingId(req), req.body?.to || "completed")));
+// 05 Exits: salon cancels a booking (fee from the security deposit).
+lifecycleRoutes.get("/bookings/:id/cancel-preview", partnerauthenticate, handle((req) => cancels.getCancelPreview(storeId(req), bookingId(req))));
+lifecycleRoutes.post(
+  "/bookings/:id/cancel",
+  partnerauthenticate,
+  handle(async (req) => {
+    await cancels.cancelBooking(storeId(req), bookingId(req), req.body);
+    // Same shape as the other booking actions: the updated booking (5.3).
+    return lifecycle.getBooking(storeId(req), bookingId(req));
+  }),
+);
+lifecycleRoutes.get("/cancel-options", partnerauthenticate, handle(() => cancels.cancelOptions()));
 
 // 04A Close Salon: close some hours of today, reopen, change, emergency requests.
 const closureId = (req) => {

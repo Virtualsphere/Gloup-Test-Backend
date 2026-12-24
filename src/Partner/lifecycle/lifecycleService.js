@@ -3,6 +3,11 @@ import * as Error from "../../core/errors/ErrorConstant.js";
 import { connection } from "../../core/database/connection.js";
 import { getClosuresForDate } from "./closureService.js";
 import {
+  NO_SHOW_GRACE_MIN,
+  getCancellationInfo,
+  repeatNoShowLabel,
+} from "./cancelService.js";
+import {
   buildAppointmentDateTime,
   formatSlotTime,
   toIstDatePart,
@@ -302,7 +307,11 @@ export async function getBooking(storeId, bookingId) {
     happened.push({ kind: "no_show", title: "Marked no-show by you", at: r.no_show_at, note: "Customer didn't come" });
   }
   if (r.no_show_reverted_at) {
-    happened.push({ kind: "reverted", title: "No-show changed to completed", at: r.no_show_reverted_at });
+    happened.push({
+      kind: "reverted",
+      title: r.completed_at ? "No-show changed to completed" : "No-show reverted to booked",
+      at: r.no_show_reverted_at,
+    });
   }
 
   const revertUntil =
@@ -341,7 +350,14 @@ export async function getBooking(storeId, bookingId) {
         ? new Date(startedAt.getTime() + UNDO_WINDOW_MS).toISOString()
         : null,
     otp_locked: Number(r.checkin_failed_attempts || 0) >= MAX_OTP_ATTEMPTS,
-    can_no_show: state === "booked" && now >= startAtMs,
+    // 5.5: a no-show can only be marked once the grace period has passed.
+    can_no_show: state === "booked" && now >= startAtMs + NO_SHOW_GRACE_MIN * 60000,
+    no_show_grace_min: NO_SHOW_GRACE_MIN,
+    no_show_note: `No-show can be marked ${NO_SHOW_GRACE_MIN} min after start time. Customer gets no refund.`,
+    repeat_no_show_label: await repeatNoShowLabel(storeId, r),
+    // 5.3 / 5.4: who cancelled, the money, and what happens next.
+    cancellation:
+      state === "cancelled" ? await getCancellationInfo(storeId, r.id) : null,
     can_cancel: state === "booked",
     no_show_revert_until: revertUntil ? revertUntil.toISOString() : null,
     can_revert_no_show: Boolean(revertUntil && now < revertUntil.getTime()),
@@ -458,14 +474,19 @@ export async function markNoShow(storeId, bookingId) {
   return getBooking(storeId, bookingId);
 }
 
-export async function revertNoShow(storeId, bookingId) {
+export async function revertNoShow(storeId, bookingId, to = "completed") {
   const r = await loadOwned(storeId, bookingId);
   if (deriveState(r) !== "no_show") throw Error.BadRequest("This booking is not marked as a no-show");
   if (Date.now() - new Date(r.no_show_at).getTime() > NO_SHOW_REVERT_MS) {
     throw Error.BadRequest("A no-show can be changed within 24 hours. Please contact GloUp support.");
   }
+  if (!["booked", "completed"].includes(to)) {
+    throw Error.BadRequest("Revert a no-show to booked or completed");
+  }
   await connection.query(
-    "UPDATE appointments SET status = 'completed', completed_at = NOW(), no_show_at = NULL, no_show_reverted_at = NOW() WHERE id = :id",
+    to === "booked"
+      ? "UPDATE appointments SET status = 'booked', no_show_at = NULL, no_show_reverted_at = NOW() WHERE id = :id"
+      : "UPDATE appointments SET status = 'completed', completed_at = NOW(), no_show_at = NULL, no_show_reverted_at = NOW() WHERE id = :id",
     { replacements: { id: r.id } },
   );
   return getBooking(storeId, bookingId);

@@ -215,7 +215,7 @@ export async function sendBookingConfirmedNotifications(appointment) {
  * WhatsApp goes out regardless of push; push skips quietly when device/store
  * data is missing.
  */
-export async function sendBookingCancelledNotifications(appointment, reason, { by = "salon" } = {}) {
+export async function sendBookingCancelledNotifications(appointment, reason, { by = "salon", message = null } = {}) {
     await sendBookingCancelledWhatsApp(appointment?.id);
 
     try {
@@ -244,9 +244,12 @@ export async function sendBookingCancelledNotifications(appointment, reason, { b
             token: [token],
             eventTitle: "Booking Cancelled",
             eventDescription:
-                by === "user"
+                // A salon cancelling one booking passes its own wording (05.3);
+                // without it this stays the holiday / user-cancel text.
+                message ||
+                (by === "user"
                     ? `Your booking with ${store.name} has been cancelled.`
-                    : `Your booking with ${store.name} was cancelled because the salon marked this day as a holiday.${reasonText}`,
+                    : `Your booking with ${store.name} was cancelled because the salon marked this day as a holiday.${reasonText}`),
         };
 
         await addUserBookingLogIfNew(
