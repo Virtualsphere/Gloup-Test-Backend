@@ -30,6 +30,7 @@ import { broadcastNewBooking } from "../../core/utils/sseManager.js";
 import { sendBookingConfirmedWhatsApp } from "../../core/utils/whatsappNotification.js";
 import { resolveDiscountedAmount, getActiveCategoryDiscountsMap } from "../../core/utils/servicePricing.js";
 import { attachOfferPrices, countOfferView } from "../../core/utils/storeOffers.js";
+import { countProfileView } from "../../Partner/insights/analyticsService.js";
 import {
     isCouponValidForContext,
     deduplicateCategoriesByName,
@@ -885,6 +886,8 @@ userappmiddleware.user = {
                 // 06B: a live partner offer prices its services down.
                 await attachOfferPrices(getservices);
                 countOfferView(getservices[0]?.store_id);
+                // 7.5 Analytics · profile views.
+                countProfileView(getservices[0]?.store_id);
                 getservices.forEach((item) => {
                     item.discounted_amount = resolveDiscountedAmount(
                         item,

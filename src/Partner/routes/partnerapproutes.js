@@ -114,6 +114,7 @@ import {
 import { lifecycleRoutes } from "../lifecycle/lifecycleRoutes.js";
 import { catalogRoutes } from "../catalog/catalogRoutes.js";
 import { offerRoutes } from "../offers/offerRoutes.js";
+import { insightsRoutes } from "../insights/insightsRoutes.js";
 import { approutes } from "../../User/routes/userapproutes.js";
 import { partnerDbController } from "../../core/database/Controller/partnerDbController.js";
 
@@ -382,6 +383,7 @@ appRoutes.patch("/v2/store-status", partnerauthenticate, updateStoreStatusV2);
 appRoutes.use("/v2", lifecycleRoutes);
 appRoutes.use("/v2", catalogRoutes);
 appRoutes.use("/v2", offerRoutes);
+appRoutes.use("/v2", insightsRoutes);
 appRoutes.get("/v2/alerts", partnerauthenticate, getAlertsV2);
 appRoutes.patch("/v2/alerts/read", partnerauthenticate, markAlertsReadV2);
 appRoutes.get("/v2/store-status/close-check", partnerauthenticate, closeCheckV2);
