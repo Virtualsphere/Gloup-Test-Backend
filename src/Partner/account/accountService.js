@@ -192,8 +192,6 @@ export async function getMore(storeId) {
             key: "holidays",
             label: "Holidays & weekly off",
             note: await holidayNote(storeId),
-            // 10A: the screens for this live in their own section.
-            available: false,
           },
         ],
       },
@@ -206,7 +204,7 @@ export async function getMore(storeId) {
             locked: true,
           },
           { key: "marketing", label: "Marketing & boost" },
-          { key: "kyc", label: "KYC & bank", note: kyc, locked: true, available: false },
+          { key: "kyc", label: "KYC & bank", note: kyc, locked: true },
         ],
       },
       {
