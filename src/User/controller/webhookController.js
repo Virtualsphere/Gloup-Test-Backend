@@ -151,6 +151,8 @@ export const handlers = {
     "subscription.authenticated": syncSubscriptionStatus,
     "subscription.activated": syncSubscriptionStatus,
     "subscription.charged": handleSubscriptionCharged,
+    // Razorpay retries a failed debit before halting: that is the grace period (08.5).
+    "subscription.pending": markInactive("pending"),
     "subscription.halted": markInactive("halted"),
     "subscription.cancelled": markInactive("cancelled"),
     "subscription.completed": markInactive("completed"),

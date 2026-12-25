@@ -15,6 +15,7 @@ import {
 } from "../../core/services/ResponseFormatter.js";
 import Razorpay from "razorpay";
 import { connection } from "../../core/database/connection.js";
+import * as subscriptionService from "../subscription/subscriptionService.js";
 import { userDbController } from "../../core/database/Controller/userDbController.js";
 import { helperfunction } from "../../core/utils/helperfunctions.js";
 import { Op, Sequelize } from "sequelize";
@@ -2262,9 +2263,20 @@ partnerappmiddleware.addstore = {
 
       // Plan prices are GST-inclusive (UI: "Includes 18% GST").
       // Do not add 18% again — that caused ₹99 → ₹116.82.
-      const totalAmount = parseFloat(plan.discount_price || 0);
+      let totalAmount = parseFloat(plan.discount_price || 0);
       if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
         throw Error.BadRequest("Invalid plan price");
+      }
+
+      // 08.2: the first payment also collects the refundable security deposit
+      // when the app asks for it and the salon has not paid one yet.
+      let depositDue = 0;
+      if (body?.include_deposit) {
+        const deposit = await subscriptionService.depositState(salon_id);
+        if (!deposit.is_paid) {
+          depositDue = deposit.amount;
+          totalAmount = parseFloat((totalAmount + depositDue).toFixed(2));
+        }
       }
       const gstRate = 0.18;
       const basePrice = parseFloat((totalAmount / (1 + gstRate)).toFixed(2));
@@ -2297,6 +2309,17 @@ partnerappmiddleware.addstore = {
       });
       console.log("✅ [createOrder] Razorpay order created:", rzpOrder.id);
 
+      if (depositDue > 0) {
+        await connection.query(
+          `INSERT INTO StoreSecurityDeposits (store_id, amount, status, razorpay_order_id)
+           VALUES (:storeId, :amount, 'due', :orderId)
+           ON DUPLICATE KEY UPDATE amount = VALUES(amount), razorpay_order_id = VALUES(razorpay_order_id)`,
+          { replacements: { storeId: salon_id, amount: depositDue, orderId: rzpOrder.id } },
+        ).catch((error) =>
+          console.warn("[createOrder] deposit row failed:", error?.message || error),
+        );
+      }
+
       const newSub = await partnerDbController.app.createSubscriptionWithOrder({
         salon_id,
         plan,
@@ -2309,6 +2332,7 @@ partnerappmiddleware.addstore = {
         total_tax: taxAmount,
         total_amount: totalAmount,
         base_price: basePrice,
+        deposit_amount: depositDue,
       };
     } catch (error) {
       console.error("❌ [createOrder] Error:", error.message || error);
@@ -2544,6 +2568,24 @@ partnerappmiddleware.addstore = {
       // ✅ Update store is_premium
       const updatedStore = await partnerDbController.app.updatestore(salon_id);
       console.log("✅ [verifyPayment] Store is_premium updated:", updatedStore);
+
+      // 08.2: a deposit collected with this order is now paid (8.4 shows it).
+      await connection
+        .query(
+          `UPDATE StoreSecurityDeposits
+           SET status = 'paid', razorpay_payment_id = :paymentId, paid_at = NOW()
+           WHERE store_id = :storeId AND razorpay_order_id = :orderId AND status = 'due'`,
+          {
+            replacements: {
+              storeId: salon_id,
+              orderId: razorpay_order_id,
+              paymentId: razorpay_payment_id || null,
+            },
+          },
+        )
+        .catch((error) =>
+          console.warn("[verifyPayment] deposit update failed:", error?.message || error),
+        );
 
       return {
         success: true,
