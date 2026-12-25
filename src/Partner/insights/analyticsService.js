@@ -1,6 +1,6 @@
 import { Sequelize } from "sequelize";
 import { connection } from "../../core/database/connection.js";
-import { compactInr } from "./insightsService.js";
+import { compactInr, storeHeader } from "./insightsService.js";
 import { istDate } from "../../core/utils/storeOffers.js";
 
 const SELECT = Sequelize.QueryTypes.SELECT;
@@ -42,7 +42,9 @@ export async function getAnalytics(storeId) {
     return istDate(d);
   })();
 
+  const store = await storeHeader(storeId);
   const locked = {
+    store,
     locked: true,
     plan_name: plan.plan_name,
     title: "Analytics is on Premium",
@@ -106,6 +108,7 @@ export async function getAnalytics(storeId) {
   const men = Number(gender.find((g) => g.gender === "male")?.revenue || 0);
 
   return {
+    store,
     locked: false,
     plan_name: plan.plan_name,
     since_label: "Last 30 days",

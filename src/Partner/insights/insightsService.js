@@ -103,6 +103,25 @@ export const RANGE_OPTIONS = [
   { key: "last_month", label: "Last month" },
 ];
 
+/** The salon strip at the top of 7.1 / 7.3 / 7.5. */
+export async function storeHeader(storeId) {
+  const [store] = await connection.query(
+    "SELECT name, is_online FROM Store WHERE id = :storeId LIMIT 1",
+    { replacements: { storeId }, type: SELECT },
+  );
+  const name = (store?.name || "Your salon").trim();
+  return {
+    name,
+    initials:
+      name
+        .split(/\s+/)
+        .slice(0, 2)
+        .map((w) => w[0]?.toUpperCase() || "")
+        .join("") || "GL",
+    is_live: store?.is_online !== false,
+  };
+}
+
 async function totals(storeId, from, to) {
   const [row] = await connection.query(
     `SELECT COALESCE(SUM(CASE WHEN ${EARNED} THEN a.amount ELSE 0 END), 0) AS revenue,
@@ -173,6 +192,7 @@ export async function getSales(storeId, query = {}) {
   );
 
   return {
+    store: await storeHeader(storeId),
     range: { ...range, options: RANGE_OPTIONS },
     revenue: now.revenue,
     revenue_label: compactInr(now.revenue),
@@ -314,6 +334,7 @@ export async function getCustomers(storeId) {
   const genderTotal = women + men;
 
   return {
+    store: await storeHeader(storeId),
     stats: [
       {
         key: "total",
