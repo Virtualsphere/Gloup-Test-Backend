@@ -153,6 +153,23 @@ async function cancelFees(storeId, day) {
   return Number(row?.cancels || 0) * 200;
 }
 
+/**
+ * Boosts (09) the salon chose to pay from its payout. They come off the day
+ * they were booked, the same way cancellation fees do.
+ */
+async function boostCharges(storeId, day) {
+  const rows = await connection
+    .query(
+      `SELECT COALESCE(SUM(total), 0) AS total FROM StoreBoosts
+       WHERE store_id = :storeId AND payment_mode = 'payout'
+         AND payment_status = 'paid'
+         AND DATE(DATE_ADD(created_at, INTERVAL 330 MINUTE)) = :day`,
+      { replacements: { storeId, day }, type: SELECT },
+    )
+    .catch(() => []);
+  return Number(rows[0]?.total || 0);
+}
+
 export function breakdown(revenue, fees = 0) {
   const commission = Math.round((revenue * PAYOUT.commission_pct) / 100);
   const gateway = Math.round((revenue * PAYOUT.gateway_pct) / 100);
@@ -177,7 +194,8 @@ export async function getPayouts(storeId) {
   const payDay = addDays(today, PAYOUT.settle_after_days);
   const totals = await dayTotals(storeId, forDay);
   const fees = await cancelFees(storeId, forDay);
-  const parts = breakdown(totals.revenue, fees);
+  const boosts = await boostCharges(storeId, forDay);
+  const parts = breakdown(totals.revenue, fees + boosts);
 
   const settlements = await connection.query(
     `SELECT amount_paid, transaction_date, status FROM SettlementLogs
@@ -198,7 +216,10 @@ export async function getPayouts(storeId) {
       const day = addDays(today, -i);
       const dayTotal = await dayTotals(storeId, day);
       if (!dayTotal.revenue) continue;
-      const dayParts = breakdown(dayTotal.revenue, await cancelFees(storeId, day));
+      const dayParts = breakdown(
+        dayTotal.revenue,
+        (await cancelFees(storeId, day)) + (await boostCharges(storeId, day)),
+      );
       history.push({
         date_label: dayLabel(day),
         amount_label: inr(dayParts.net),
@@ -237,9 +258,18 @@ export async function getPayouts(storeId) {
         },
         {
           label: "Cancellation fees",
-          value_label: parts.fees ? `− ${inr(parts.fees)}` : inr(0),
-          tone: parts.fees ? "debit" : null,
+          value_label: fees ? `− ${inr(fees)}` : inr(0),
+          tone: fees ? "debit" : null,
         },
+        ...(boosts
+          ? [
+              {
+                label: "Boost",
+                value_label: `− ${inr(boosts)}`,
+                tone: "debit",
+              },
+            ]
+          : []),
       ],
       total_label: "You receive",
       total_value_label: inr(parts.net),

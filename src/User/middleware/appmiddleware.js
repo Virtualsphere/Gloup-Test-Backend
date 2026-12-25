@@ -30,6 +30,7 @@ import { broadcastNewBooking } from "../../core/utils/sseManager.js";
 import { sendBookingConfirmedWhatsApp } from "../../core/utils/whatsappNotification.js";
 import { resolveDiscountedAmount, getActiveCategoryDiscountsMap } from "../../core/utils/servicePricing.js";
 import { attachOfferPrices, countOfferView } from "../../core/utils/storeOffers.js";
+import { rankBoostedFirst, countBoostImpressions } from "../../core/utils/storeBoosts.js";
 import { countProfileView } from "../../Partner/insights/analyticsService.js";
 import {
     isCouponValidForContext,
@@ -2920,6 +2921,11 @@ userappmiddleware.user = {
             categoryDiscounts,
         };
 
+        // 09 Boost: a paid salon takes the top spots for customers inside its
+        // reach, and being listed counts towards its "Seen by".
+        const ordered = await rankBoostedFirst(rawData);
+        countBoostImpressions(ordered.map((row) => row.id));
+
         return {
             pagination: {
                 page: parsedPage,
@@ -2927,7 +2933,7 @@ userappmiddleware.user = {
                 totalRecords,
                 totalPages
             },
-            data: formatNearbyStores(rawData, pricingCtx)
+            data: formatNearbyStores(ordered, pricingCtx)
         };
     },
 
@@ -2957,8 +2963,12 @@ userappmiddleware.user = {
         bookingCount = u?.paid_booking_count ?? null;
     }
 
+    // 09 Boost, as in the nearby list above.
+    const ordered = await rankBoostedFirst(result.rawData);
+    countBoostImpressions(ordered.map((row) => row.id));
+
     return formatSalonList({
-        rawData: result.rawData,
+        rawData: ordered,
         page: params.page,
         limit: params.limit,
         totalRecords: result.totalRecords,
