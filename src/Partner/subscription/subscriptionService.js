@@ -200,6 +200,8 @@ export async function getQuote(storeId, query = {}) {
       },
     ],
     cta: `Pay ${inr(payToday)} & start`,
+    // The app opens Razorpay checkout with this key; the secret stays here.
+    razorpay_key: process.env.RZ_PAY_ID || null,
   };
 }
 
