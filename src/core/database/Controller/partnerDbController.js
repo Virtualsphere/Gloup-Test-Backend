@@ -27,6 +27,7 @@ import logger from "../../utils/logger.js";
 import { logErrorToDB } from "../../utils/loggerDB.js";
 import { openRefundRequests } from "../../utils/refunds.js";
 import { getActiveClosure } from "../../../Partner/lifecycle/closureService.js";
+import { graceBanner } from "../../../Partner/subscription/subscriptionService.js";
 import { BANNER_ORDER, liveBannerWhere } from "../../utils/banners.js";
 import { uploadToS3, S3upload, deleteIfExists } from "../../utils/s3/s3Upload.js";
 import Razorpay from "razorpay";
@@ -5499,6 +5500,8 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
         is_open: Boolean(store.is_online !== false && !closureInfo && !activeClosure),
         // 04A: set while the partner has closed some hours and we are inside them.
         closure: activeClosure,
+        // 08.5: a failed auto-debit shows on Home until it is paid.
+        grace: await graceBanner(storeId).catch(() => null),
         is_online: store.is_online !== false,
         today_hours_label: todayHoursLabel,
         unread_alerts_count: Number(unreadAlertsCount || 0),
