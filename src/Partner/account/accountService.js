@@ -21,6 +21,14 @@ const SUPPORT_PHONE = process.env.SUPPORT_PHONE || "+917538808796";
 
 const FONT_SIZES = ["small", "normal", "large", "larger"];
 
+/** What 10.3 shows beside "Font size". */
+const FONT_LABELS = {
+  small: "Small",
+  normal: "Normal",
+  large: "Large",
+  larger: "Larger",
+};
+
 const DAY_NAMES = [
   "Sunday",
   "Monday",
@@ -456,13 +464,19 @@ export async function getSettings(storeId) {
       warning:
         "Hours with bookings can't be closed. For help, contact GloUp customer care.",
     },
-    font: {
-      title: "Font size",
-      value: FONT_SIZES.includes(store.font_size) ? store.font_size : "large",
-      options: FONT_SIZES,
-      value_label: "Large",
-      preview: { title: "Priya R · 10:30 AM", subtitle: "Haircut + Hair spa" },
-    },
+    font: (() => {
+      const value = FONT_SIZES.includes(store.font_size)
+        ? store.font_size
+        : "normal";
+      return {
+        title: "Font size",
+        value,
+        options: FONT_SIZES,
+        // This used to read "Large" whatever was chosen.
+        value_label: FONT_LABELS[value],
+        preview: { title: "Priya R · 10:30 AM", subtitle: "Haircut + Hair spa" },
+      };
+    })(),
     toggles: [
       {
         key: "booking_sound",
