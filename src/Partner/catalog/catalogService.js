@@ -102,7 +102,7 @@ const slug = (name) =>
   String(name || "").trim().toLowerCase().replace(/&/g, "and").replace(/\s+/g, "_");
 
 /** "01:30:00" -> 90 */
-const durationMinutes = (time) => {
+export const durationMinutes = (time) => {
   const m = String(time || "").match(/^(\d{1,2}):(\d{2})/);
   return m ? Number(m[1]) * 60 + Number(m[2]) : 60;
 };
@@ -204,11 +204,12 @@ export async function listCatalog(storeId, query = {}) {
   const categoryId = query.category_id ? Number(query.category_id) : null;
 
   const rows = await connection.query(
-    `SELECT s.*, c.name AS category_name, c.image AS category_image
+    `SELECT s.*, sc.name AS category_name, c.image AS category_image
      FROM StoreServices s
-     LEFT JOIN category c ON c.id = s.service_category
+     LEFT JOIN Servicecategory sc ON sc.id = s.service_category
+     LEFT JOIN category c ON c.name = sc.name
      WHERE s.store_id = :storeId
-     ORDER BY c.name ASC, s.priority ASC, s.id DESC`,
+     ORDER BY sc.name ASC, s.priority ASC, s.id DESC`,
     { replacements: { storeId }, type: SELECT },
   );
   const counts = await bookingCounts(storeId);
@@ -303,9 +304,10 @@ export async function listCatalog(storeId, query = {}) {
 
 async function loadService(storeId, serviceId) {
   const [row] = await connection.query(
-    `SELECT s.*, c.name AS category_name, c.image AS category_image
+    `SELECT s.*, sc.name AS category_name, c.image AS category_image
      FROM StoreServices s
-     LEFT JOIN category c ON c.id = s.service_category
+     LEFT JOIN Servicecategory sc ON sc.id = s.service_category
+     LEFT JOIN category c ON c.name = sc.name
      WHERE s.id = :serviceId AND s.store_id = :storeId LIMIT 1`,
     { replacements: { serviceId, storeId }, type: SELECT },
   );

@@ -10,7 +10,7 @@
 import { Sequelize } from "sequelize";
 import * as Error from "../../core/errors/ErrorConstant.js";
 import { connection } from "../../core/database/connection.js";
-import { inr } from "../catalog/catalogService.js";
+import { inr, durationMinutes } from "../catalog/catalogService.js";
 import { istDate } from "../../core/utils/storeOffers.js";
 import { loadOffers, getActiveOfferPrices } from "../../core/utils/storeOffers.js";
 
@@ -234,8 +234,38 @@ export async function getMore(storeId) {
 
 /** ── 10.2 Salon profile ─────────────────────────────────────────────── */
 
-const incomeLabel = (value) =>
-  value ? `${value} · Private` : "Not shared · Private";
+/**
+ * Onboarding stores monthly income as a plain number ("450000"), but older
+ * rows hold a band someone typed ("3 to 5 Lakhs"). Numbers become money;
+ * anything else is shown as it was written.
+ */
+const incomeLabel = (value) => {
+  const text = String(value ?? "").trim();
+  if (!text) return "Not shared · Private";
+  const amount = Number(text.replace(/[,\s₹]/g, ""));
+  return Number.isFinite(amount) && amount > 0
+    ? `${inr(amount)} · Private`
+    : `${text} · Private`;
+};
+
+/** "owner" -> "Sole owner", "employee_operated" -> "Run by employees". */
+const ownershipLabel = (value) => {
+  const text = String(value ?? "").trim();
+  if (!text) return "Not set";
+  const known = {
+    owner: "Sole owner",
+    sole_owner: "Sole owner",
+    employee_operated: "Run by employees",
+    manager_operated: "Run by a manager",
+    partnership: "Partnership",
+    family: "Family business",
+    chain: "Chain · more than one outlet",
+  };
+  return (
+    known[text.toLowerCase()] ||
+    text.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase())
+  );
+};
 
 async function languagesOf(storeId) {
   const rows = await connection
@@ -319,7 +349,7 @@ export async function getProfile(storeId) {
         {
           key: "ownership",
           label: "Ownership & operations",
-          value: store.ownership_type || "Not set",
+          value: ownershipLabel(store.ownership_type),
         },
         {
           key: "income",
@@ -658,7 +688,7 @@ export async function seeAsCustomer(storeId) {
       name: row.name,
       price_label: inr(offerAmount ?? row.amount),
       was_label: offerAmount ? inr(row.amount) : null,
-      duration_label: `${Number(row.duration || 0)} min`,
+      duration_label: `${durationMinutes(row.duration)} min`,
       book_label: "Book",
     };
   });

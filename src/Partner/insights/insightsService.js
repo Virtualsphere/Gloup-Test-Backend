@@ -182,7 +182,7 @@ export async function getSales(storeId, query = {}) {
   const services = await connection.query(
     `SELECT COALESCE(ss.service_name, 'Other') AS name,
             COUNT(*) AS done,
-            COALESCE(SUM(ai.amount), 0) AS revenue
+            COALESCE(SUM(ai.service_amount), 0) AS revenue
      FROM appointment_items ai
      INNER JOIN appointments a ON a.id = ai.appointment_id
      LEFT JOIN StoreServices ss ON ss.id = ai.service_id
@@ -321,7 +321,7 @@ export async function getCustomers(storeId) {
   const churn = total ? Math.round((lost.length / total) * 100) : 0;
 
   const gender = await connection.query(
-    `SELECT ss.service_for AS gender, COALESCE(SUM(ai.amount), 0) AS revenue
+    `SELECT ss.service_for AS gender, COALESCE(SUM(ai.service_amount), 0) AS revenue
      FROM appointment_items ai
      INNER JOIN appointments a ON a.id = ai.appointment_id
      INNER JOIN StoreServices ss ON ss.id = ai.service_id

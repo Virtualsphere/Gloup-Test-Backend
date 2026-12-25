@@ -274,9 +274,9 @@ export async function createOffer(storeId, body) {
   if (type === "percent" && value >= 100) throw Error.BadRequest("Discount must be under 100%");
 
   const services = await connection.query(
-    `SELECT s.id, s.service_name, s.amount, s.service_category, c.name AS category_name
+    `SELECT s.id, s.service_name, s.amount, s.service_category, sc.name AS category_name
      FROM StoreServices s
-     LEFT JOIN category c ON c.id = s.service_category
+     LEFT JOIN Servicecategory sc ON sc.id = s.service_category
      WHERE s.store_id = :storeId AND s.id IN (:serviceIds) AND s.status = 'active'`,
     { replacements: { storeId, serviceIds }, type: SELECT },
   );
