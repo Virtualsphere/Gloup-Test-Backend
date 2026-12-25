@@ -207,7 +207,10 @@ export async function listCatalog(storeId, query = {}) {
     `SELECT s.*, sc.name AS category_name, c.image AS category_image
      FROM StoreServices s
      LEFT JOIN Servicecategory sc ON sc.id = s.service_category
-     LEFT JOIN category c ON c.name = sc.name
+     LEFT JOIN (
+       SELECT name, MIN(image) AS image FROM category
+       WHERE status = 'active' GROUP BY name
+     ) c ON c.name = sc.name
      WHERE s.store_id = :storeId
      ORDER BY sc.name ASC, s.priority ASC, s.id DESC`,
     { replacements: { storeId }, type: SELECT },
@@ -307,7 +310,10 @@ async function loadService(storeId, serviceId) {
     `SELECT s.*, sc.name AS category_name, c.image AS category_image
      FROM StoreServices s
      LEFT JOIN Servicecategory sc ON sc.id = s.service_category
-     LEFT JOIN category c ON c.name = sc.name
+     LEFT JOIN (
+       SELECT name, MIN(image) AS image FROM category
+       WHERE status = 'active' GROUP BY name
+     ) c ON c.name = sc.name
      WHERE s.id = :serviceId AND s.store_id = :storeId LIMIT 1`,
     { replacements: { serviceId, storeId }, type: SELECT },
   );
