@@ -360,6 +360,12 @@ export const OPENAPI_SCHEMAS = {
   },
   AdminBroadcastNotificationRequest: {
     type: "object",
+    description:
+      "Sends a push + in-app notification right away, or schedules it when scheduled_at is set. " +
+      "Every recipient's message starts with their name: users get \"Hi <first name>, <description>\", " +
+      "partners get \"Hi <salon name>, <description>\", and anyone without a name gets \"Hi there, <description>\". " +
+      "Response when sent: { message, notification_id, recipients }. " +
+      "Response when scheduled: { message, scheduled: true, scheduled_id, scheduled_at }.",
     required: ["notification_type", "title", "description"],
     properties: {
       notification_type: { type: "string", enum: ["general", "subscription"], example: "general" },
@@ -380,8 +386,34 @@ export const OPENAPI_SCHEMAS = {
           "Optional. Filter customer audience by User.loyalty_status. When set, sent_to is forced to user. Tiers: new_user (0 bookings), first_booking (1), repeat (2-4), loyal (5-9), vip (10+).",
       },
       title: { type: "string", example: "VIP offer" },
-      description: { type: "string", example: "Exclusive discount for VIP customers" },
+      description: {
+        type: "string",
+        example: "Exclusive discount for VIP customers",
+        description: "The message. Do not start it with \"Hi\": the greeting with the reader's name is added automatically.",
+      },
       store_id: { type: "integer", description: "Required for subscription type" },
+      image: {
+        type: "string",
+        format: "binary",
+        description: "Optional picture: upload a file, or send an image URL as text in the same field.",
+      },
+      scheduled_at: {
+        type: "string",
+        format: "date-time",
+        example: "2026-12-27T05:00:00.000Z",
+        description:
+          "Optional. Leave out to send now. Set to a future date-time (ISO 8601; this example is 27 Dec 10:30 AM IST) " +
+          "to save it and send it automatically at that time. Scheduled ones are listed by " +
+          "/admin/app/getschedulednotifications and can be cancelled with /admin/app/cancelschedulednotification.",
+      },
+    },
+  },
+  AdminCancelScheduledNotificationRequest: {
+    type: "object",
+    description: "Cancels a scheduled notification that has not been sent yet (status 'scheduled').",
+    required: ["id"],
+    properties: {
+      id: { type: "integer", example: 12, description: "scheduled_id returned by /admin/app/addnotification" },
     },
   },
   AdminTargetedNotificationRequest: {

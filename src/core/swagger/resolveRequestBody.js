@@ -58,6 +58,8 @@ const EXACT_BODY_MAP = {
   "PATCH /partner/app/v2/store/update": "PartnerCreateStoreMultipart",
 
   "POST /admin/app/addnotification": "AdminBroadcastNotificationRequest",
+  "POST /admin/app/getschedulednotifications": "EmptyBody",
+  "POST /admin/app/cancelschedulednotification": "AdminCancelScheduledNotificationRequest",
   "POST /admin/app/send-targeted-notification": "AdminTargetedNotificationRequest",
   "POST /admin/app/createpartner": "AdminCreatePartnerMultipart",
   "POST /admin/app/editpartner": "AdminCreatePartnerMultipart",
