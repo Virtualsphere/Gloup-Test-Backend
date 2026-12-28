@@ -16,6 +16,7 @@ import {
   updateSalonDetailsv2,
 } from "../../../Partner/controller/partnerappcontroller.js";
 import { addcategory } from "../../../Admin/controller/adminappcontroller.js";
+import { PAYOUT } from "../../../Partner/insights/insightsService.js";
 // import { cat } from "shelljs";
 import {
   formatSlotTime,
@@ -5254,16 +5255,17 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
       const prevMonthDate = new Date(Date.UTC(year, month - 1, 1));
       const prevMonthStartIst = prevMonthDate.toISOString().slice(0, 10);
 
-      // Next Friday payout label
-      const fridayOffset = (5 - istNow.getUTCDay() + 7) % 7 || 7;
-      const nextFriday = new Date(istNow);
-      nextFriday.setUTCDate(nextFriday.getUTCDate() + fridayOffset);
+      // Payout label. Section 07 settles a day's bookings after
+      // PAYOUT.settle_after_days, and KYC, payouts and help all say so, so the
+      // home card follows the same constant instead of its own weekly rule.
+      const payDay = new Date(istNow);
+      payDay.setUTCDate(payDay.getUTCDate() + PAYOUT.settle_after_days);
       const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
       const monthNames = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun",
         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
       ];
-      const payoutDateLabel = `${dayNames[nextFriday.getUTCDay()]}, ${nextFriday.getUTCDate()} ${monthNames[nextFriday.getUTCMonth()]}`;
+      const payoutDateLabel = `${dayNames[payDay.getUTCDay()]}, ${payDay.getUTCDate()} ${monthNames[payDay.getUTCMonth()]}`;
       const comparisonLabel = `vs last ${dayNames[lastWeekDate.getUTCDay()]}`;
 
       const formatTime12 = (hhmm) => {
