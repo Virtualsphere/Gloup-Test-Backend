@@ -56,7 +56,7 @@ const BANNER_TYPES = ["main", "sub", "sub2"];
 /**
  * The Banner V2 fields of an add / update request (multipart, so every value
  * arrives as a string). Only keys present in `body` are returned, so an
- * update leaves the rest alone. "" clears a date or the colour.
+ * update leaves the rest alone. "" clears a date; an empty colour is ignored.
  * Throws BadRequest on a bad date, colour or an end before the start.
  */
 function bannerFields(body = {}) {
@@ -85,7 +85,10 @@ function bannerFields(body = {}) {
     if (has("color")) {
         const color = String(body.color ?? "").trim();
         if (color && !/^#[0-9a-f]{6}$/i.test(color)) throw Error.BadRequest("Colour must look like #1A2B3C");
-        fields.color = color || null;
+        // Empty = leave the colour alone (a new banner gets the column default).
+        // Banner.color is NOT NULL in the database, so writing null fails the
+        // save - and the form sends "" for every User App / Website banner.
+        if (color) fields.color = color;
     }
     return fields;
 }
