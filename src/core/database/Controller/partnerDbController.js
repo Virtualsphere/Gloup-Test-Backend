@@ -5305,14 +5305,14 @@ PartnerSubscriptionPlanfeatureMapping.belongsTo(
       const [kpiRow] = await connection.query(
         `
         SELECT
-          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) = :todayIst AND status IN ('booked','confirmed','completed') THEN amount ELSE 0 END), 0) AS today_revenue,
-          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) = :lastWeekIst AND status IN ('booked','confirmed','completed') THEN amount ELSE 0 END), 0) AS last_week_revenue,
+          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) = :todayIst AND status = 'completed' THEN amount ELSE 0 END), 0) AS today_revenue,
+          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) = :lastWeekIst AND status = 'completed' THEN amount ELSE 0 END), 0) AS last_week_revenue,
           SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) = :todayIst AND status = 'completed' THEN 1 ELSE 0 END) AS today_done,
           SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) = :todayIst AND status IN ('booked','confirmed') THEN 1 ELSE 0 END) AS today_remaining,
-          COALESCE(SUM(CASE WHEN status IN ('booked','confirmed','completed') THEN amount ELSE 0 END), 0) AS overall_revenue,
-          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :monthStartIst AND status IN ('booked','confirmed','completed') THEN amount ELSE 0 END), 0) AS month_revenue,
+          COALESCE(SUM(CASE WHEN status = 'completed' THEN amount ELSE 0 END), 0) AS overall_revenue,
+          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :monthStartIst AND status = 'completed' THEN amount ELSE 0 END), 0) AS month_revenue,
           SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :monthStartIst AND status IN ('booked','confirmed','completed') THEN 1 ELSE 0 END) AS month_bookings,
-          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :prevMonthStartIst AND DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) < :monthStartIst AND status IN ('booked','confirmed','completed') THEN amount ELSE 0 END), 0) AS prev_month_revenue,
+          COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :prevMonthStartIst AND DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) < :monthStartIst AND status = 'completed' THEN amount ELSE 0 END), 0) AS prev_month_revenue,
           COALESCE(SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :weekStartIst AND status = 'completed' THEN amount ELSE 0 END), 0) AS week_completed_revenue,
           SUM(CASE WHEN DATE(DATE_ADD(booking_date, INTERVAL 330 MINUTE)) >= :weekStartIst AND status = 'completed' THEN 1 ELSE 0 END) AS week_completed_count
         FROM appointments
