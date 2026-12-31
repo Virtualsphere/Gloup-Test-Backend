@@ -2743,6 +2743,50 @@ adminDbController.app = {
       throw Error.SomethingWentWrong("Failed to fetch partner payment status");
     }
   },
+  // Notification > Add Notification > Schedule. The cron in
+  // core/services/adminNotificationService.js sends it at scheduled_at.
+  addScheduledNotification: async (data) => {
+    try {
+      return await adminDbController.Models.ScheduledAdminNotifications.create({
+        notification_type: data.notification_type,
+        sent_to: data.sent_to || null,
+        store_id: data.store_id || null,
+        loyalty_status: data.loyalty_status || null,
+        title: data.title || null,
+        description: data.description || null,
+        image: data.image || null,
+        scheduled_at: data.scheduled_at,
+        status: "scheduled",
+      });
+    } catch (error) {
+      console.error("addScheduledNotification error:", error?.parent?.sqlMessage || error.message);
+      throw Error.SomethingWentWrong("Failed to schedule notification");
+    }
+  },
+  // Every scheduled notification, upcoming first by time, then the rest newest first.
+  getScheduledNotifications: async () => {
+    try {
+      return await adminDbController.Models.ScheduledAdminNotifications.findAll({
+        order: [
+          [connection.literal("status = 'scheduled'"), "DESC"],
+          [connection.literal("CASE WHEN status = 'scheduled' THEN scheduled_at END"), "ASC"],
+          ["scheduled_at", "DESC"],
+        ],
+        raw: true,
+      });
+    } catch (error) {
+      console.error("getScheduledNotifications error:", error?.parent?.sqlMessage || error.message);
+      throw Error.SomethingWentWrong("Failed to fetch scheduled notifications");
+    }
+  },
+  // Cancels only a notification that is still waiting; returns false otherwise.
+  cancelScheduledNotification: async (id) => {
+    const [count] = await adminDbController.Models.ScheduledAdminNotifications.update(
+      { status: "cancelled", cancelled_at: new Date() },
+      { where: { id, status: "scheduled" } }
+    );
+    return count > 0;
+  },
   addnotificationlogsadmin: async (data) => {
     try {
       return await adminDbController.Models.Adminnotificationlogs.create({
@@ -2859,7 +2903,8 @@ adminDbController.app = {
         attributes: [
           ['deviceId', 'deviceId'],
           ['id', 'partner_id'],
-          ['images', 'images']
+          ['images', 'images'],
+          ['name', 'name'],
         ]
       })
       return res;
@@ -2935,6 +2980,7 @@ saveSuccessfulNotificationTokens: async (successTokens) => {
           ['id', 'user_id'],
           ['profilePic', 'profilePic'],
           ['loyalty_status', 'loyalty_status'],
+          ['firstname', 'firstname'],
         ]
       })
       return res;
@@ -2960,6 +3006,7 @@ saveSuccessfulNotificationTokens: async (successTokens) => {
           ["id", "user_id"],
           ["profilePic", "profilePic"],
           ["loyalty_status", "loyalty_status"],
+          ["firstname", "firstname"],
         ],
       });
     } catch (error) {

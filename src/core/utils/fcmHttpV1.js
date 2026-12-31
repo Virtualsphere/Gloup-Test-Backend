@@ -27,7 +27,7 @@ function mapHttpErrorToFcmCode(status, errorBody) {
  * FCM HTTP v1 send using fetch (same transport as OAuth fallback).
  * Returns a sendEachForMulticast-compatible result shape.
  */
-export async function sendEachForMulticastViaHttpV1(message) {
+export async function sendEachForMulticastViaHttpV1(message, bodyByToken = null) {
     const tokens = message.tokens || [];
     const accessToken = await getFcmAccessTokenViaFetch();
     const projectId = getFirebaseProjectId();
@@ -47,7 +47,7 @@ export async function sendEachForMulticastViaHttpV1(message) {
                             token,
                             notification: {
                                 title: message.notification?.title,
-                                body: message.notification?.body,
+                                body: bodyByToken?.[token] ?? message.notification?.body,
                                 ...(message.notification?.imageUrl && {
                                     image: message.notification.imageUrl,
                                 }),

@@ -16,6 +16,7 @@ import { withLeaderLock } from "./leaderLock.js";
 import { reconcilePayments } from "../services/paymentReconciliation.js";
 import { queueMode, enqueuePartnerInvoice } from "../queue/jobs.js";
 import { sendPartnerInvoice } from "../queue/handlers/partnerInvoice.js";
+import { processDueScheduledNotifications } from "../services/adminNotificationService.js";
 import cron from 'node-cron';
 
 
@@ -101,6 +102,7 @@ export class CronHelper {
         this.schedulePaymentReconciliation();
         this.scheduleCancelledBookingNotify();
         this.scheduleMonthlyPartnerReports();
+        this.scheduleAdminNotifications();
 
         // Add other cron jobs here
     }
@@ -112,6 +114,23 @@ export class CronHelper {
     static cronOnce(name, ttlMs, fn) {
         return withLeaderLock(name, ttlMs, fn, { release: false }).catch((error) => {
             console.error(`[cron] ${name} failed:`, error);
+        });
+    }
+
+    // Every minute: send the admin's scheduled notifications whose time has
+    // come (Notification > Add Notification > Schedule). Rows are claimed one by
+    // one, so an overlapping run on another server never sends one twice.
+    static scheduleAdminNotifications() {
+        cron.schedule('* * * * *', async () => {
+            await CronHelper.cronOnce("scheduled-admin-notifications", 50 * 1000, async () => {
+                try {
+                    await processDueScheduledNotifications();
+                } catch (error) {
+                    console.error("Error in scheduled admin notification cron:", error);
+                }
+            });
+        }, {
+            timezone: 'Asia/Kolkata'
         });
     }
 
