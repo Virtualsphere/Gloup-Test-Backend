@@ -7,8 +7,12 @@ import {
     acquirePushDedupeLock,
     sendPushNotification,
 } from "./pushNotificationService.js";
-import { getBookingWhatsAppPayload, sendBookingCancelledWhatsApp } from "./whatsappNotification.js";
-import { sendUserRescheduledSMS } from "./smsNotification.js";
+import {
+    getBookingWhatsAppPayload,
+    sendBookingCancelledWhatsApp,
+    sendBookingRescheduledWhatsApp,
+} from "./whatsappNotification.js";
+import { sendPartnerRescheduledSMS, sendUserRescheduledSMS } from "./smsNotification.js";
 import { buildAppointmentDateTime, toIstDatePart } from "../schema/formats.js";
 
 const BOOKING_LOG_TTL_SECONDS = 86400;
@@ -336,14 +340,21 @@ export async function sendPartnerBookingCancelledAlert(appointment, { refunded =
  * After a customer reschedules: SMS with the new slot, plus a push. Never throws;
  * a messaging failure must not undo the reschedule.
  */
-export async function sendBookingRescheduledNotifications(appointmentId) {
+// `previous` = the slot before the reschedule, { booking_date_fmt,
+// booking_time_fmt } from getBookingWhatsAppPayload() read before the update.
+export async function sendBookingRescheduledNotifications(appointmentId, previous = null) {
     try {
         const data = await getBookingWhatsAppPayload(appointmentId);
         if (!data) {
             console.warn(`[BookingNotify] No booking data for rescheduled appointment ${appointmentId}`);
             return;
         }
-        await sendUserRescheduledSMS(data);
+        // Customer + salon: WhatsApp and SMS. Each sender catches its own errors.
+        await Promise.all([
+            sendBookingRescheduledWhatsApp(data, previous),
+            sendUserRescheduledSMS(data, previous),
+            sendPartnerRescheduledSMS(data, previous),
+        ]);
 
         const appointment = await userDbController.Models.appointments.findOne({
             where: { id: appointmentId },

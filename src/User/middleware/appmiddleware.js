@@ -27,7 +27,7 @@ import { withBookingReservation, SlotFullError, SlotNotFoundError, CouponLimitEr
 import axios from "axios";
 import { formatNearbyStores, formatSalonList, formatTopSalons, formatSalonResponse, formatCouponResponse, formatWelcomeOffer, formatReviewListV2 } from "../../core/services/ResponseFormatter.js";
 import { broadcastNewBooking } from "../../core/utils/sseManager.js";
-import { sendBookingConfirmedWhatsApp } from "../../core/utils/whatsappNotification.js";
+import { sendBookingConfirmedWhatsApp, getBookingWhatsAppPayload } from "../../core/utils/whatsappNotification.js";
 import { resolveDiscountedAmount, getActiveCategoryDiscountsMap } from "../../core/utils/servicePricing.js";
 import { attachOfferPrices, countOfferView } from "../../core/utils/storeOffers.js";
 import { rankBoostedFirst, countBoostImpressions } from "../../core/utils/storeBoosts.js";
@@ -632,14 +632,20 @@ userappmiddleware.user = {
                 throw Error.BadRequest("Please pick a time slot that has not already passed");
             }
 
+            // The slot before the change, for the "rescheduled from ... to ..." messages.
+            const before = await getBookingWhatsAppPayload(getbooking.id).catch(() => null);
+
             const response = await userDbController.app.updatebookingdate(body, user.id);
 
             if (!response) {
                 throw Error.SomethingWentWrong("could not update booking")
             }
 
-            // SMS + push with the new slot (fire and forget).
-            void sendBookingRescheduledNotifications(getbooking.id);
+            // WhatsApp + SMS to customer and salon, and a push (fire and forget).
+            void sendBookingRescheduledNotifications(getbooking.id, before && {
+                booking_date_fmt: before.booking_date_fmt,
+                booking_time_fmt: before.booking_time_fmt,
+            });
 
             return {
                 message: "Booking Updated Successfully",

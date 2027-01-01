@@ -265,6 +265,82 @@ async function sendUserCancelledWhatsApp(data) {
   });
 }
 
+// The slot before a reschedule: { booking_date_fmt, booking_time_fmt }, in
+// getBookingWhatsAppPayload()'s formats. "-" when unknown (e.g. no slot).
+const oldSlot = (previous) => ({
+  date: previous?.booking_date_fmt || "-",
+  time: previous?.booking_time_fmt || "-",
+});
+
+/**
+ * "Booking rescheduled" WhatsApp to the customer (gloup_rescheduling_customer):
+ * the old and new slot. `data` is getBookingWhatsAppPayload() after the change.
+ */
+async function sendUserRescheduledWhatsApp(data, previous) {
+  const customerName = [data.user_firstname, data.user_lastname].filter(Boolean).join(" ") || "Customer";
+  const old = oldSlot(previous);
+
+  return sendWhatsAppTemplate({
+    templateName: "gloup_rescheduling_customer",
+    languageCode: "en",
+    namespace: "7e6a90a7_e658_4047_acdf_4f945d9a45f4",
+    to: data.user_phone,
+    components: {
+      body_customer_name: textComponent("customer_name", customerName),
+      body_booking_id: textComponent("booking_id", data.id),
+      body_salon_name: textComponent("salon_name", data.salon_name),
+      body_old_booking_date: textComponent("old_booking_date", old.date),
+      body_old_booking_time: textComponent("old_booking_time", old.time),
+      body_booking_date: textComponent("booking_date", data.booking_date_fmt),
+      body_booking_time: textComponent("booking_time", data.booking_time_fmt),
+      body_service_name: textComponent("service_name", data.service_names),
+      body_salon_address: textComponent("salon_address", data.salon_address),
+      body_salon_phoneno: textComponent("salon_phoneno", data.salon_phone),
+    },
+  });
+}
+
+/**
+ * "Booking rescheduled" WhatsApp to the partner (gloup_rescheduling_partner).
+ * Goes to the salon's WhatsApp number, falling back to its phone, like the
+ * new-booking message.
+ */
+async function sendPartnerRescheduledWhatsApp(data, previous) {
+  const customerName = [data.user_firstname, data.user_lastname].filter(Boolean).join(" ") || "Customer";
+  const old = oldSlot(previous);
+
+  return sendWhatsAppTemplate({
+    templateName: "gloup_rescheduling_partner",
+    languageCode: "en",
+    namespace: "7e6a90a7_e658_4047_acdf_4f945d9a45f4",
+    to: data.salon_whatsapp || data.salon_phone,
+    components: {
+      body_partner_name: textComponent("partner_name", data.salon_name),
+      body_booking_id: textComponent("booking_id", data.id),
+      body_customer_name: textComponent("customer_name", customerName),
+      body_customer_mobileno: textComponent("customer_mobileno", data.user_phone),
+      body_old_booking_date: textComponent("old_booking_date", old.date),
+      body_old_booking_time: textComponent("old_booking_time", old.time),
+      body_booking_date: textComponent("booking_date", data.booking_date_fmt),
+      body_booking_time: textComponent("booking_time", data.booking_time_fmt),
+      body_service_details_name: textComponent("service_details_name", data.service_names),
+      body_payment_status: textComponent("payment_status", formatPaymentStatus(data.payment_status)),
+    },
+  });
+}
+
+/** Both "booking rescheduled" WhatsApp messages. Never throws. */
+export async function sendBookingRescheduledWhatsApp(data, previous) {
+  try {
+    await Promise.all([
+      sendUserRescheduledWhatsApp(data, previous),
+      sendPartnerRescheduledWhatsApp(data, previous),
+    ]);
+  } catch (error) {
+    console.error("[WhatsApp] sendBookingRescheduledWhatsApp error:", error);
+  }
+}
+
 /**
  * Sends the "refund initiated" WhatsApp message to the customer.
  */

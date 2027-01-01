@@ -26,6 +26,8 @@ const SMS_TEMPLATES = {
   userRefund: process.env.MSG91_SMS_USER_REFUND_TEMPLATE_ID || "6b20fbec7b1c6e85ef0cb362",
   userRefundCredited: process.env.MSG91_SMS_USER_REFUND_CREDITED_TEMPLATE_ID || "6b20fb82492f75404b0dec54",
   userRefundWallet: process.env.MSG91_SMS_USER_REFUND_WALLET_TEMPLATE_ID || "6b20d9a69e2360668c0e3412",
+  userRescheduled: process.env.MSG91_SMS_USER_RESCHEDULE_TEMPLATE_ID || "6b35eae4b7dadedb100646f3",
+  partnerRescheduled: process.env.MSG91_SMS_PARTNER_RESCHEDULE_TEMPLATE_ID || "6b35eb5188416340880837f2",
 };
 
 function formatMobile(raw) {
@@ -149,14 +151,56 @@ export async function sendUserBookingSMS(data, { onceKey, label } = {}) {
 }
 
 /**
- * "New time slot" SMS after a reschedule. There is no separate DLT template for
- * it, so it reuses the approved booking-confirmed one, which carries the date
- * and time. Sent once per new slot (a second reschedule texts again).
+ * "Booking rescheduled" SMS to the customer (gloup_rescheduling_customer):
+ * old and new slot. `previous` is the slot before the change
+ * ({ booking_date_fmt, booking_time_fmt }). Sent once per new slot (a second
+ * reschedule texts again).
  */
-export async function sendUserRescheduledSMS(data) {
-  return sendUserBookingSMS(data, {
-    onceKey: `reschedule:${data.id}:${data.booking_date_fmt}:${data.booking_time_fmt}`,
+export async function sendUserRescheduledSMS(data, previous) {
+  const customerName = [data.user_firstname, data.user_lastname].filter(Boolean).join(" ") || "Customer";
+  return sendFlowSMS({
     label: `customer reschedule SMS (appointment ${data.id})`,
+    templateId: SMS_TEMPLATES.userRescheduled,
+    onceKey: `reschedule:${data.id}:${data.booking_date_fmt}:${data.booking_time_fmt}`,
+    to: data.user_phone,
+    vars: [
+      customerName, // var1 customer name
+      data.id, // var2 booking id
+      data.salon_name, // var3 salon name
+      previous?.booking_date_fmt, // var4 old date
+      previous?.booking_time_fmt, // var5 old time
+      data.booking_date_fmt, // var6 new date
+      data.booking_time_fmt, // var7 new time
+      data.service_names, // var8 services
+      data.salon_address, // var9 salon address
+      data.salon_phone, // var10 salon phone
+    ],
+  });
+}
+
+/**
+ * "Booking rescheduled" SMS to the partner (salon), gloup_rescheduling_partner.
+ * Goes to the salon's phone, else its WhatsApp number.
+ */
+export async function sendPartnerRescheduledSMS(data, previous) {
+  const customerName = [data.user_firstname, data.user_lastname].filter(Boolean).join(" ") || "Customer";
+  return sendFlowSMS({
+    label: `partner reschedule SMS (appointment ${data.id})`,
+    templateId: SMS_TEMPLATES.partnerRescheduled,
+    onceKey: `reschedule:${data.id}:${data.booking_date_fmt}:${data.booking_time_fmt}:partner`,
+    to: data.salon_phone || data.salon_whatsapp,
+    vars: [
+      data.salon_name, // var1 salon name
+      data.id, // var2 booking id
+      customerName, // var3 customer name
+      data.user_phone, // var4 customer mobile
+      previous?.booking_date_fmt, // var5 old date
+      previous?.booking_time_fmt, // var6 old time
+      data.booking_date_fmt, // var7 new date
+      data.booking_time_fmt, // var8 new time
+      data.service_names, // var9 services
+      formatPaymentStatus(data.payment_status), // var10 payment status
+    ],
   });
 }
 
